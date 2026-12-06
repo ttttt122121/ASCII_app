@@ -1,7 +1,8 @@
-"""Анализ фотографии: статистика, автоматические параметры и план сетки."""
+"""Анализ фотографии: статистика, порог чёрного и план сетки."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -18,18 +19,10 @@ class ImageStats:
     height: int
     detail: float             # 0 (гладкое изображение) .. 1 (очень детальное)
     black_threshold: float    # порог "практически чёрного", шкала 0..255
-    highlight_gain: float     # множитель яркости (>=1), чтобы светлые места не были тусклыми
-    local_contrast: float     # сила локального контраста
-    sharpen: float            # сила повышения резкости
-    saturation_gain: float    # лёгкое усиление насыщенности
 
 
 def analyze(img: Image.Image, cfg: EngineConfig) -> ImageStats:
-    """Вычисляет статистику и автоматические параметры обработки.
-
-    Все формулы здесь - эвристики первого этапа; их нужно проверять на реальных
-    фотографиях.
-    """
+    """Статистика для автоматического подбора сетки и порога чёрного (эвристики)."""
     w, h = img.size
     scale = _ANALYSIS_LONG_SIDE / max(w, h)
     small = img if scale >= 1 else img.resize(
@@ -37,7 +30,6 @@ def analyze(img: Image.Image, cfg: EngineConfig) -> ImageStats:
     )
     arr = np.asarray(small, dtype=np.uint8)
     mx = arr.max(axis=2)
-    mn = arr.min(axis=2)
 
     # порог чёрного: уровень шума самых тёмных пикселей + запас, в жёстких границах
     floor = float(np.percentile(mx, 2.0))
@@ -55,35 +47,18 @@ def analyze(img: Image.Image, cfg: EngineConfig) -> ImageStats:
     g_mean = float(grad[vis].mean()) if vis.any() else 0.0
     detail = float(np.clip((g_mean - 0.015) / (0.07 - 0.015), 0.0, 1.0))
 
-    hi = float(np.percentile(luma[visible], 99.7)) if visible.any() else 1.0
-    gain = float(np.clip(0.97 / hi, 1.0, 1.35)) if hi > 0.05 else 1.0
-
-    mxv = mx[visible].astype(np.float32)
-    sat = (mxv - mn[visible].astype(np.float32)) / np.maximum(mxv, 1.0)
-    sat_mean = float(sat.mean()) if sat.size else 0.0
-    sat_gain = 1.0 + 0.2 * (1.0 - float(np.clip(sat_mean / 0.5, 0.0, 1.0)))
-
-    return ImageStats(
-        width=w,
-        height=h,
-        detail=detail,
-        black_threshold=thr,
-        highlight_gain=gain,
-        local_contrast=0.35 - 0.15 * detail,
-        sharpen=0.30 + 0.40 * (1.0 - detail),
-        saturation_gain=sat_gain,
-    )
+    return ImageStats(width=w, height=h, detail=detail, black_threshold=thr)
 
 
-def _make_grid(cfg: EngineConfig, stats: ImageStats, cols: int, font_px: int) -> GridLayout:
-    cw, ch = measure_cell(cfg.font_path, font_px)
+def _make_grid(cfg: EngineConfig, stats: ImageStats, cols: int, font_px: int, font_file: Path) -> GridLayout:
+    cw, ch = measure_cell(font_file, font_px)
     rows = max(1, round(cols * cw * stats.height / (stats.width * ch)))
-    tw = cfg.match_cell_w
+    tw = cfg.black_probe_w
     th = max(1, round(tw * ch / cw))
     return GridLayout(cols=cols, rows=rows, cell_w=cw, cell_h=ch, tile_w=tw, tile_h=th)
 
 
-def plan_grid(stats: ImageStats, cfg: EngineConfig) -> tuple[GridLayout, int]:
+def plan_grid(stats: ImageStats, cfg: EngineConfig, font_file: Path) -> tuple[GridLayout, int]:
     """Подбирает число символов в сетке и размер шрифта в PNG.
 
     Число символов зависит от детальности и разрешения оригинала. Размер шрифта
@@ -98,12 +73,12 @@ def plan_grid(stats: ImageStats, cfg: EngineConfig) -> tuple[GridLayout, int]:
         # наименьший шрифт, при котором PNG не уже оригинала
         font_px = cfg.max_font_px
         for px in range(cfg.min_font_px, cfg.max_font_px + 1):
-            if measure_cell(cfg.font_path, px)[0] * cols >= stats.width:
+            if measure_cell(font_file, px)[0] * cols >= stats.width:
                 font_px = px
                 break
         # при превышении лимита сначала уменьшаем шрифт, потом число символов
         while True:
-            grid = _make_grid(cfg, stats, cols, font_px)
+            grid = _make_grid(cfg, stats, cols, font_px, font_file)
             if grid.out_pixels <= cfg.max_output_pixels or font_px <= cfg.hard_min_font_px:
                 break
             font_px -= 1

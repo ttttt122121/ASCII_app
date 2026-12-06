@@ -15,8 +15,8 @@ class GridLayout:
 
     cols, rows        - число символов по горизонтали / вертикали.
     cell_w, cell_h    - размер ячейки в пикселях готового PNG.
-    tile_w, tile_h    - размер ячейки в пикселях "рабочего" изображения,
-                        на котором идёт сравнение с глифами.
+    tile_w, tile_h    - размер "пробы" одной ячейки в пикселях; на пробе определяется,
+                        чёрная ли ячейка (на самих цветах и символах не используется).
     """
 
     cols: int
@@ -40,7 +40,7 @@ class GridLayout:
 
     @property
     def tile_size(self) -> tuple[int, int]:
-        """(ширина, высота) рабочего изображения."""
+        """(ширина, высота) изображения проб."""
         return self.cols * self.tile_w, self.rows * self.tile_h
 
     @property
@@ -48,7 +48,7 @@ class GridLayout:
         return self.tile_w * self.tile_h
 
     def cells(self, arr: np.ndarray) -> np.ndarray:
-        """Представление рабочего изображения как сетки ячеек.
+        """Представление изображения проб как сетки ячеек.
 
         arr: (rows*tile_h, cols*tile_w, ...) - C-непрерывный массив
         (допускается срез по целым строкам ячеек).
@@ -64,13 +64,12 @@ class GridLayout:
 class EngineConfig:
     """Внутренние параметры движка.
 
-    Пользовательских настроек на этом этапе нет: все значения подбираются
-    автоматически или берутся отсюда. Позже ручные настройки можно будет
-    добавить переопределением полей этого класса.
+    Пользовательских настроек на этом этапе нет: значения берутся отсюда или
+    подбираются автоматически.
     """
 
     # --- пути ---
-    font_path: Path = PROJECT_ROOT / "assets" / "fonts" / "DejaVuSansMono.ttf"
+    font_path: Path | None = None     # None: Consolas Bold из папки шрифтов Windows
     output_dir: Path = PROJECT_ROOT / "output"
 
     # --- сетка символов ---
@@ -83,23 +82,29 @@ class EngineConfig:
     max_font_px: int = 36
     hard_min_font_px: int = 12        # нижняя граница при превышении лимита мегапикселей
     max_output_pixels: int = 50_000_000
-    max_source_pixels: int = 16_000_000   # более крупные оригиналы предварительно уменьшаются
 
-    # --- подбор символов ---
-    match_cell_w: int = 8             # ширина ячейки сравнения (высота выводится из пропорций)
-    min_symbol_brightness: float = 0.35   # нижняя граница яркости символа (доля от максимума)
-
-    tone_exponent: float = 0.5        # целевая яркость = L^exponent (1.0 - физически точно, <1 светлее)
+    # --- параметры референса app.py ---
+    color_levels: int = 24
+    white_lift: float = 0.7
+    saturation: float = 1.25
+    contrast: float = 1.12
+    brightness: float = 8
+    symbol_gamma: float = 0.72        # index = round(gray ** gamma * (len(RAMP) - 1))
 
     # --- чёрные области ---
+    black_probe_w: int = 4            # ширина пробы ячейки (высота выводится из пропорций)
     black_percentile: float = 97.0
     black_thr_min: float = 12.0       # пороги в шкале 0..255 (sRGB, максимум по каналам)
     black_thr_max: float = 20.0
     black_thr_margin: float = 12.0
 
-    # --- предобработка ---
-    local_contrast_sigma_cells: float = 6.0
-    sharpen_sigma_px: float = 1.0
+    # --- свечение (glow) ---
+    glow_strength: float = 2.2        # общий множитель; 0 выключает свечение
+    glow_sigmas_cells: tuple[float, float] = (0.8, 2.2)   # радиусы размытия в ширинах ячейки
+    glow_weights: tuple[float, float] = (0.6, 0.4)
+    glow_wide_sigma_cells: float = 5.0    # широкое размытие, которое вычитается (убирает сплошную дымку)
+    glow_wide_weight: float = 0.9
+    glow_px_w: int = 3                # ширина ячейки в слое свечения (px); высота по пропорциям
 
     # --- вывод ---
     write_glyph_stats: bool = True

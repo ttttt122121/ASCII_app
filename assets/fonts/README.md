@@ -1,18 +1,23 @@
 # Шрифт
 
-Движок использует только **DejaVu Sans Mono Regular** и ничего не подставляет
-взамен. Если файла нет или это другой шрифт, программа остановится с ошибкой.
+Основной рендеринг использует только **Consolas Bold** (файл `consolab.ttf`),
+как в референсе (`pygame.font.SysFont("consolas", ..., bold=True)`).
 
-## Где взять
+## Где его берёт движок
 
-1. Откройте https://dejavu-fonts.github.io/ → Download → архив
-   `dejavu-fonts-ttf-2.37.zip` (TTF).
-2. Из архива возьмите файл `dejavu-fonts-ttf-2.37/ttf/DejaVuSansMono.ttf`
-   (именно он, не `-Bold` и не `-Oblique`).
-3. Положите его сюда, имя должно быть точным:
+Автоматически, по порядку:
 
-       assets/fonts/DejaVuSansMono.ttf
+1. `%WINDIR%\Fonts\consolab.ttf` (обычно `C:\Windows\Fonts\consolab.ttf`)
+2. `%LOCALAPPDATA%\Microsoft\Windows\Fonts\consolab.ttf` (установка для одного пользователя)
 
-Лицензия шрифта (свободная, Bitstream Vera + public domain) лежит в архиве
-в файле `LICENSE`. Положите её рядом с шрифтом, например как
-`assets/fonts/DejaVu-LICENSE.txt`.
+Consolas входит в состав Windows 11. Если файла нет, установите Consolas
+(например, вместе с Microsoft Office или Visual Studio). Копировать шрифт в
+проект не нужно.
+
+Если файл найден, но это не Consolas Bold (другое семейство, Regular, Italic),
+программа остановится с ошибкой: подмена шрифта не допускается.
+
+## DejaVuSansMono.ttf
+
+Файл `assets/fonts/DejaVuSansMono.ttf` с прошлого этапа больше не используется
+для рендеринга. Его можно оставить или удалить, на работу движка он не влияет.
