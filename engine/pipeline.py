@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import csv
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
+from PIL import Image
 
-from .analysis import analyze, plan_grid
+from .analysis import ImageStats, analyze, plan_grid
 from .color import adjust_cells, black_cells, quantize_colors
 from .config import EngineConfig, GridLayout
 from .glyphs import GlyphSet, build_glyph_set, resolve_font_path
@@ -51,6 +52,63 @@ def write_glyph_stats(path: Path, counts: dict[str, int], glyphs: GlyphSet) -> N
             ])
 
 
+def convert_frame(
+    img: Image.Image,
+    stats: ImageStats,
+    grid: GridLayout,
+    glyphs: GlyphSet,
+    cfg: EngineConfig,
+    log: Callable[[str], None] | None = None,
+    progress: Callable[[float], None] | None = None,
+) -> tuple[Image.Image, np.ndarray]:
+    """Преобразует одно изображение в ASCII-изображение с готовой сеткой и глифами.
+
+    Единая точка обработки: через неё идут и фотографии, и каждый кадр GIF/видео.
+    Возвращает (изображение, индексы символов).
+    """
+    say = log or (lambda message: None)
+
+    say("[3/6] Уменьшение до размера сетки")
+    cells = build_cells(img, grid)
+
+    say("[4/6] Чёрные области и цветовая обработка")
+    black = black_cells(cells.dark_ref, grid, stats.black_threshold, cfg)
+    del cells.dark_ref
+    adjusted = adjust_cells(cells.small, cfg)
+    del cells
+    say(f"      чёрных ячеек: {black.mean() * 100:.1f}%")
+
+    say("[5/6] Выбор символов по яркости и квантование цветов")
+    idx = select_symbols(adjusted, black, cfg)
+    colors = quantize_colors(adjusted, cfg.color_levels)
+    colors[black] = 0
+    del adjusted
+
+    say("[6/6] Отрисовка, свечение и сохранение PNG")
+    image = render_image(idx, colors, black, glyphs, grid, cfg, progress)
+    return image, idx
+
+
+def plan_animation(first: Image.Image, cfg: EngineConfig, max_pixels: int) -> tuple[EngineConfig, GridLayout, GlyphSet]:
+    """Сетка, размер шрифта и глифы для всей анимации - один раз, по первому кадру.
+
+    Возвращает конфигурацию с лимитом размера кадра для анимации, сетку и глифы.
+    """
+    acfg = replace(cfg, max_output_pixels=max_pixels)
+    font_file = resolve_font_path(acfg.font_path)
+    stats = analyze(first, acfg)
+    grid, font_px = plan_grid(stats, acfg, font_file)
+    glyphs = build_glyph_set(font_file, font_px)
+    return acfg, grid, glyphs
+
+
+def render_frame(img: Image.Image, grid: GridLayout, glyphs: GlyphSet, cfg: EngineConfig) -> Image.Image:
+    """Кадр анимации: собственный анализ (порог чёрного) и полная обработка, сетка общая."""
+    stats = analyze(img, cfg)
+    image, _ = convert_frame(img, stats, grid, glyphs, cfg)
+    return image
+
+
 def run(input_path: Path, cfg: EngineConfig | None = None, log: Callable[[str], None] = print) -> EngineResult:
     cfg = cfg or EngineConfig()
     input_path = Path(input_path)
@@ -71,24 +129,6 @@ def run(input_path: Path, cfg: EngineConfig | None = None, log: Callable[[str], 
     log(f"      сетка {grid.cols}x{grid.rows} символов, ячейка {grid.cell_w}x{grid.cell_h} px, "
         f"PNG {grid.out_w}x{grid.out_h} ({grid.out_pixels / 1e6:.1f} МП)")
 
-    log("[3/6] Уменьшение до размера сетки")
-    cells = build_cells(img, grid)
-    del img
-
-    log("[4/6] Чёрные области и цветовая обработка")
-    black = black_cells(cells.dark_ref, grid, stats.black_threshold, cfg)
-    del cells.dark_ref
-    adjusted = adjust_cells(cells.small, cfg)
-    del cells
-    log(f"      чёрных ячеек: {black.mean() * 100:.1f}%")
-
-    log("[5/6] Выбор символов по яркости и квантование цветов")
-    idx = select_symbols(adjusted, black, cfg)
-    colors = quantize_colors(adjusted, cfg.color_levels)
-    colors[black] = 0
-    del adjusted
-
-    log("[6/6] Отрисовка, свечение и сохранение PNG")
     last = [-1]
 
     def progress(frac: float) -> None:
@@ -97,7 +137,8 @@ def run(input_path: Path, cfg: EngineConfig | None = None, log: Callable[[str], 
             last[0] = step
             log(f"      отрисовка: {int(frac * 100)}%")
 
-    image = render_image(idx, colors, black, glyphs, grid, cfg, progress)
+    image, idx = convert_frame(img, stats, grid, glyphs, cfg, log, progress)
+    del img
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
     out_path = cfg.output_dir / f"{input_path.stem}_ascii.png"
     image.save(out_path, format="PNG", compress_level=cfg.png_compress_level)

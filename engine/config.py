@@ -106,6 +106,16 @@ class EngineConfig:
     glow_wide_weight: float = 0.9
     glow_px_w: int = 3                # ширина ячейки в слое свечения (px); высота по пропорциям
 
+    # --- анимация (GIF / MP4) ---
+    anim_mp4_max_pixels: int = 2_100_000       # лимит размера кадра MP4 (около 1080p)
+    anim_gif_max_pixels: int = 1_000_000       # лимит размера кадра GIF
+    anim_gif_min_pixels: int = 250_000         # ниже этого размер кадра GIF не уменьшается
+    anim_gif_memory_budget: int = 900_000_000  # байт: все кадры GIF Pillow держит в памяти до записи
+    gif_max_fps: float = 20.0                  # частота GIF при конвертации из видео
+    mp4_crf: int = 18
+    mp4_preset: str = "medium"
+    workers: int = 0                           # потоков обработки кадров: 0 = авто (до 4)
+
     # --- вывод ---
     write_glyph_stats: bool = True
     png_compress_level: int = 6
