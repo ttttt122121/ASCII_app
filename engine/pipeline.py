@@ -10,7 +10,7 @@ from typing import Callable
 import numpy as np
 from PIL import Image
 
-from .analysis import ImageStats, analyze, plan_grid
+from .analysis import analyze, plan_grid
 from .color import adjust_cells, black_cells, quantize_colors
 from .config import EngineConfig, GridLayout
 from .glyphs import GlyphSet, build_glyph_set, resolve_font_path
@@ -54,7 +54,7 @@ def write_glyph_stats(path: Path, counts: dict[str, int], glyphs: GlyphSet) -> N
 
 def convert_frame(
     img: Image.Image,
-    stats: ImageStats,
+    black_threshold: float,
     grid: GridLayout,
     glyphs: GlyphSet,
     cfg: EngineConfig,
@@ -72,7 +72,7 @@ def convert_frame(
     cells = build_cells(img, grid)
 
     say("[4/6] Чёрные области и цветовая обработка")
-    black = black_cells(cells.dark_ref, grid, stats.black_threshold, cfg)
+    black = black_cells(cells.dark_ref, grid, black_threshold, cfg)
     del cells.dark_ref
     adjusted = adjust_cells(cells.small, cfg)
     del cells
@@ -89,23 +89,28 @@ def convert_frame(
     return image, idx
 
 
-def plan_animation(first: Image.Image, cfg: EngineConfig, max_pixels: int) -> tuple[EngineConfig, GridLayout, GlyphSet]:
-    """Сетка, размер шрифта и глифы для всей анимации - один раз, по первому кадру.
+def plan_animation(
+    first: Image.Image, cfg: EngineConfig, max_pixels: int
+) -> tuple[EngineConfig, GridLayout, GlyphSet, float]:
+    """Параметры для всей анимации - один раз, по первому кадру.
 
-    Возвращает конфигурацию с лимитом размера кадра для анимации, сетку и глифы.
+    Возвращает конфигурацию с лимитом размера кадра для анимации, сетку, глифы и
+    порог чёрного. Дальше они не меняются, поэтому масштаб символов и граница
+    "чёрного" остаются постоянными и не мерцают от кадра к кадру.
     """
     acfg = replace(cfg, max_output_pixels=max_pixels)
     font_file = resolve_font_path(acfg.font_path)
     stats = analyze(first, acfg)
     grid, font_px = plan_grid(stats, acfg, font_file)
     glyphs = build_glyph_set(font_file, font_px)
-    return acfg, grid, glyphs
+    return acfg, grid, glyphs, stats.black_threshold
 
 
-def render_frame(img: Image.Image, grid: GridLayout, glyphs: GlyphSet, cfg: EngineConfig) -> Image.Image:
-    """Кадр анимации: собственный анализ (порог чёрного) и полная обработка, сетка общая."""
-    stats = analyze(img, cfg)
-    image, _ = convert_frame(img, stats, grid, glyphs, cfg)
+def render_frame(
+    img: Image.Image, grid: GridLayout, glyphs: GlyphSet, cfg: EngineConfig, black_threshold: float
+) -> Image.Image:
+    """Кадр анимации: та же обработка, что у фотографии, но без повторного анализа кадра."""
+    image, _ = convert_frame(img, black_threshold, grid, glyphs, cfg)
     return image
 
 
@@ -137,7 +142,7 @@ def run(input_path: Path, cfg: EngineConfig | None = None, log: Callable[[str], 
             last[0] = step
             log(f"      отрисовка: {int(frac * 100)}%")
 
-    image, idx = convert_frame(img, stats, grid, glyphs, cfg, log, progress)
+    image, idx = convert_frame(img, stats.black_threshold, grid, glyphs, cfg, log, progress)
     del img
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
     out_path = cfg.output_dir / f"{input_path.stem}_ascii.png"

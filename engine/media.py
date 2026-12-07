@@ -7,17 +7,20 @@ FFmpeg и FFprobe запускаются как отдельные програ�
 """
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import shutil
 import statistics
 import subprocess
 import tempfile
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
@@ -28,6 +31,8 @@ from .config import EngineConfig
 from .pipeline import plan_animation, render_frame
 
 Log = Callable[[str], None]
+
+SCAN_TIMEOUT = 600.0   # секунд на чтение меток времени; при превышении выбирается безопасный путь VFR
 
 FFMPEG_DOWNLOAD_HINT = (
     "Где взять: https://ffmpeg.org/download.html (для Windows - сборки gyan.dev или BtbN, "
@@ -122,6 +127,7 @@ def _write_gif(
     cfg: EngineConfig,
     grid,
     glyphs,
+    black_threshold: float,
     tmp: Path,
     duration,
     loop: int | None,
@@ -132,7 +138,7 @@ def _write_gif(
     progress = _Progress(total, log, "кадры")
 
     def work(img: Image.Image) -> Image.Image:
-        return _quantize(render_frame(img, grid, glyphs, cfg))
+        return _quantize(render_frame(img, grid, glyphs, cfg, black_threshold))
 
     results = _ordered_map(work, frames, _worker_count(cfg))
 
@@ -193,7 +199,7 @@ def convert_gif(path: Path, cfg: EngineConfig | None = None, log: Log = print) -
                 f"длительность {sum(durations) / 1000:.2f} с")
 
             log("[1/2] Планирование сетки по первому кадру")
-            acfg, grid, glyphs = plan_animation(first, cfg, _gif_pixel_cap(cfg, n))
+            acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, n))
             log(_grid_line(grid))
 
             def frames() -> Iterator[Image.Image]:
@@ -203,7 +209,7 @@ def convert_gif(path: Path, cfg: EngineConfig | None = None, log: Log = print) -
                     yield _gif_rgb(im)
 
             log("[2/2] Обработка кадров")
-            _write_gif(frames(), acfg, grid, glyphs, tmp, durations, loop, n, log)
+            _write_gif(frames(), acfg, grid, glyphs, black_thr, tmp, durations, loop, n, log)
         os.replace(tmp, out)
     except BaseException:
         _remove(tmp)
@@ -257,6 +263,151 @@ def _frac(value) -> Fraction:
         return Fraction(0)
 
 
+class _PtsScan:
+    """Потоковая статистика меток времени кадров без хранения всего списка.
+
+    Метки приходят в порядке декодирования (из-за B-кадров не по возрастанию), поэтому
+    они проходят через небольшую кучу и выдаются по возрастанию. В памяти остаются
+    только куча (WINDOW), первые REF интервалов для опорного значения и счётчики.
+    """
+
+    WINDOW = 64      # выдерживаемая глубина переупорядочивания кадров
+    REF = 256        # по стольким первым интервалам берётся опорный (медианный) интервал
+    ODD_TOLERANCE = 0.25   # интервал "нестандартный", если отличается от опорного более чем на 25%
+    ODD_SHARE = 0.01       # VFR, если нестандартных интервалов больше 1%
+
+    def __init__(self) -> None:
+        self._heap: list[tuple[float, float]] = []
+        self._ref: list[float] | None = []
+        self._median = 0.0
+        self.count = 0
+        self.missing = 0       # пакеты без метки времени
+        self.diffs = 0
+        self.odd = 0
+        self.disorder = 0      # нарушения порядка глубже окна (метки недостоверны)
+        self.first: float | None = None
+        self.last: float | None = None
+        self.last_dur = 0.0
+
+    def add(self, pts: float, dur: float) -> None:
+        heapq.heappush(self._heap, (pts, dur))
+        if len(self._heap) > self.WINDOW:
+            self._emit(*heapq.heappop(self._heap))
+
+    def finish(self) -> None:
+        while self._heap:
+            self._emit(*heapq.heappop(self._heap))
+        if self._ref:
+            self._set_reference()
+
+    def _is_odd(self, d: float) -> bool:
+        return abs(d - self._median) > self.ODD_TOLERANCE * self._median
+
+    def _set_reference(self) -> None:
+        self._median = statistics.median(self._ref)
+        if self._median > 0:
+            self.odd += sum(1 for d in self._ref if self._is_odd(d))
+        self._ref = None
+
+    def _emit(self, t: float, dur: float) -> None:
+        self.count += 1
+        if self.first is None:
+            self.first = t
+        if self.last is not None:
+            d = t - self.last
+            if d < 0:
+                self.disorder += 1
+            else:
+                self.diffs += 1
+                if self._ref is not None:
+                    self._ref.append(d)
+                    if len(self._ref) >= self.REF:
+                        self._set_reference()
+                elif self._median > 0 and self._is_odd(d):
+                    self.odd += 1
+        self.last = t
+        self.last_dur = dur
+
+    @property
+    def median(self) -> float:
+        return self._median
+
+    @property
+    def reliable(self) -> bool:
+        total = self.count + self.missing
+        return self.count >= 3 and self.disorder == 0 and self._median > 0 and self.missing <= 0.1 * total
+
+    @property
+    def vfr(self) -> bool:
+        return self.diffs > 0 and self.odd / self.diffs > self.ODD_SHARE
+
+    @property
+    def span(self) -> float:
+        """Длительность видеоряда: от первого кадра до конца последнего."""
+        return (self.last - self.first) + (self.last_dur if self.last_dur > 0 else self._median)
+
+
+def _scan_timestamps(ffprobe: str, path: Path, stream_index: int, timeout: float) -> _PtsScan | None:
+    """Читает метки времени пакетов потоком. None, если не удалось (ошибка или тайм-аут)."""
+    cmd = [ffprobe, "-v", "error", "-select_streams", str(stream_index),
+           "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", str(path)]
+    err = tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
+    except OSError:
+        err.close()
+        return None
+    timed_out = threading.Event()
+
+    def kill() -> None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, kill)
+    timer.start()
+    scan = _PtsScan()
+    try:
+        for raw in proc.stdout:
+            parts = raw.decode("utf-8", errors="replace").strip().split(",")
+            try:
+                pts = float(parts[0])
+            except (ValueError, IndexError):
+                scan.missing += 1
+                continue
+            try:
+                dur = float(parts[1])
+            except (ValueError, IndexError):
+                dur = 0.0
+            scan.add(pts, dur)
+        code = proc.wait()
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        err.close()
+    if timed_out.is_set() or code != 0:
+        return None
+    scan.finish()
+    return scan
+
+
+@lru_cache(maxsize=4)
+def _passthrough_args(ffmpeg: str) -> tuple[str, ...]:
+    """Параметры "без дублирования и пропуска кадров": -fps_mode (FFmpeg 5.1+) или -vsync."""
+    try:
+        res = _run([ffmpeg, "-hide_banner", "-h", "full"], 60)
+        if "-fps_mode" not in _text(res.stdout, 10**8):
+            return ("-vsync", "passthrough")
+    except MediaError:
+        pass
+    return ("-fps_mode", "passthrough")
+
+
 @dataclass
 class VideoInfo:
     path: Path
@@ -265,11 +416,14 @@ class VideoInfo:
     width: int           # размер кадра после автоповорота
     height: int
     fps: Fraction        # частота кадров результата
-    frames: int          # число кадров (для VFR - оценка)
+    frames: int          # число кадров (для VFR и неопределённых случаев - оценка)
     duration: float      # секунды
     has_audio: bool
     audio_codec: str | None
-    vfr: bool            # переменная частота кадров
+    vfr: bool            # переменная частота кадров (или не удалось исключить)
+    vfr_uncertain: bool  # метки времени прочитать не удалось: выбран безопасный путь как для VFR
+    video_start: float   # start_time видеодорожки и звука (с), для сохранения их взаимного сдвига
+    audio_start: float
 
 
 def probe_video(path: Path) -> VideoInfo:
@@ -305,49 +459,41 @@ def probe_video(path: Path) -> VideoInfo:
     r_fps, avg_fps = _frac(video.get("r_frame_rate")), _frac(video.get("avg_frame_rate"))
     duration = float(video.get("duration") or data.get("format", {}).get("duration") or 0)
 
-    # метки времени пакетов: по ним отличаем постоянную частоту от переменной (VFR)
-    pts: list[float] = []
-    res = None
-    try:
-        res = _run([ffprobe, "-v", "error", "-select_streams", str(video["index"]),
-                    "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(path)], 900)
-    except MediaError:
-        pass
-    if res is not None and res.returncode == 0:
-        for line in res.stdout.decode("utf-8", errors="replace").splitlines():
-            try:
-                pts.append(float(line.strip().rstrip(",")))
-            except ValueError:
-                continue
-        pts.sort()
-
-    base = r_fps or avg_fps
-    if len(pts) >= 3:
-        diffs = [b - a for a, b in zip(pts, pts[1:])]
-        med = statistics.median(diffs)
-        if med > 0:
-            odd = sum(1 for d in diffs if abs(d - med) > 0.25 * med)
-            vfr = odd / len(diffs) > 0.01
-            if not vfr and (not base or abs(1.0 / med - float(base)) / float(base) > 0.02):
-                base = Fraction(1.0 / med).limit_denominator(1001)
+    # Метки времени всех пакетов читаются потоком (память не растёт с длиной видео).
+    scan = _scan_timestamps(ffprobe, path, int(video["index"]), SCAN_TIMEOUT)
+    uncertain = False
+    if scan is not None and scan.reliable:
+        frames = scan.count
+        vfr = scan.vfr
+        if vfr:
+            # одна запись на исходный кадр в среднем, длительность - реальная по меткам
+            duration = scan.span
+            fps = Fraction(frames / duration).limit_denominator(1000)
         else:
-            vfr = False
-    else:
-        vfr = bool(r_fps and avg_fps and abs(float(r_fps) - float(avg_fps)) / float(r_fps) > 0.005)
-
-    fps = (avg_fps or base) if vfr else base
-    if not fps:
-        raise MediaError("Не удалось определить частоту кадров видео.")
-    if vfr:
-        frames = max(1, round(duration * float(fps)))
-    else:
-        frames = len(pts) or int(video.get("nb_frames") or 0) or max(1, round(duration * float(fps)))
+            fps = r_fps or avg_fps
+            if not fps or abs(1.0 / scan.median - float(fps)) / float(fps) > 0.02:
+                fps = Fraction(1.0 / scan.median).limit_denominator(1001)
+            duration = frames / float(fps)
+    elif scan is not None and 0 < scan.count < 3 and scan.disorder == 0:
+        # один-два кадра: нерегулярность не определима, считаем постоянной частотой
+        fps = r_fps or avg_fps or Fraction(25)
+        frames, vfr = scan.count, False
         duration = frames / float(fps)
+    else:
+        # Тайм-аут, ошибка или недостоверные метки: молча считать видео CFR нельзя
+        # (скорость исказилась бы). Выбирается путь VFR: приведение к постоянной частоте.
+        uncertain = vfr = True
+        fps = avg_fps or r_fps
+        if not fps:
+            raise MediaError("Не удалось определить частоту кадров видео.")
+        frames = max(1, round(duration * float(fps)))
 
     return VideoInfo(
         path=path, ffmpeg=ffmpeg, ffprobe=ffprobe, width=width, height=height, fps=fps, frames=frames,
         duration=duration, has_audio=audio is not None,
-        audio_codec=(audio or {}).get("codec_name"), vfr=vfr,
+        audio_codec=(audio or {}).get("codec_name"), vfr=vfr, vfr_uncertain=uncertain,
+        video_start=float(video.get("start_time") or 0.0),
+        audio_start=float((audio or {}).get("start_time") or 0.0),
     )
 
 
@@ -364,6 +510,9 @@ class _Decoder:
         cmd = [info.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(info.path)]
         if vf:
             cmd += ["-vf", vf]
+        # rawvideo по умолчанию работает в режиме постоянной частоты: FFmpeg дублирует или
+        # пропускает кадры при сдвиге старта и пробелах. passthrough отдаёт кадры как есть.
+        cmd += list(_passthrough_args(info.ffmpeg))
         cmd += ["-an", "-sn", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
         self._err = tempfile.TemporaryFile()
         try:
@@ -424,10 +573,16 @@ class _Encoder:
     """FFmpeg-процесс: принимает сырые RGB-кадры (stdin) и пишет MP4 (H.264, yuv420p)."""
 
     def __init__(self, info: VideoInfo, w: int, h: int, tmp: Path, keep_audio: bool, cfg: EngineConfig) -> None:
-        cmd = [info.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
-               "-framerate", f"{info.fps.numerator}/{info.fps.denominator}", "-i", "pipe:0"]
+        cmd = [info.ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
         audio = keep_audio and info.has_audio
+        if audio:
+            # FFmpeg отсчитывает время входного файла от самого раннего потока; чтобы звук и
+            # видео остались в прежнем взаимном положении, новое видео сдвигается на ту же величину
+            offset = info.video_start - min(info.video_start, info.audio_start)
+            if offset > 0.001:
+                cmd += ["-itsoffset", f"{offset:.6f}"]
+        cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
+                "-framerate", f"{info.fps.numerator}/{info.fps.denominator}", "-i", "pipe:0"]
         if audio:
             cmd += ["-i", str(info.path)]
         cmd += ["-map", "0:v:0"]
@@ -437,7 +592,7 @@ class _Encoder:
         cmd += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:black,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
                 "-c:v", "libx264", "-preset", cfg.mp4_preset, "-crf", str(cfg.mp4_crf), "-pix_fmt", "yuv420p",
                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-movflags", "+faststart"]
+                "-movflags", "+faststart"] + list(_passthrough_args(info.ffmpeg))
         if audio:
             cmd += ["-c:a", "copy"] if info.audio_codec == "aac" else ["-c:a", "aac", "-b:a", "192k"]
         else:
@@ -501,22 +656,31 @@ def _first_frame(frames: Iterator[Image.Image]) -> Image.Image:
     return first
 
 
+def _check_count(info: VideoInfo, done: int, log: Log) -> None:
+    """Предупреждение, если число обработанных кадров заметно отличается от ожидаемого
+    (например, повреждённый источник, который FFmpeg дочитал не до конца)."""
+    tolerance = 1 if not info.vfr else max(2, round(0.02 * info.frames))
+    if abs(done - info.frames) > tolerance:
+        log(f"      ВНИМАНИЕ: обработано {done} кадров, ожидалось около {info.frames}. "
+            "Исходный файл мог быть повреждён или оборван.")
+
+
 def _video_to_mp4(info: VideoInfo, cfg: EngineConfig, tmp: Path, keep_audio: bool, log: Log) -> None:
-    # CFR: кадры берутся как есть (rawvideo не дублирует и не отбрасывает кадры);
-    # VFR: приводятся к постоянной средней частоте, длительность и скорость сохраняются
+    # CFR: кадры берутся как есть (passthrough);
+    # VFR: приводятся к постоянной частоте, длительность и скорость сохраняются
     vf = f"fps={info.fps.numerator}/{info.fps.denominator}" if info.vfr else None
     with _Decoder(info, vf) as dec:
         frames = dec.frames()
         first = _first_frame(frames)
         log("[1/2] Планирование сетки по первому кадру")
-        acfg, grid, glyphs = plan_animation(first, cfg, cfg.anim_mp4_max_pixels)
+        acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels)
         log(_grid_line(grid))
 
         log("[2/2] Обработка кадров")
         progress = _Progress(info.frames, log, "кадры")
 
         def work(img: Image.Image) -> bytes:
-            return render_frame(img, grid, glyphs, acfg).tobytes()
+            return render_frame(img, grid, glyphs, acfg, black_thr).tobytes()
 
         with _Encoder(info, grid.out_w, grid.out_h, tmp, keep_audio, acfg) as enc:
             for data in _ordered_map(work, chain([first], frames), _worker_count(acfg)):
@@ -524,6 +688,7 @@ def _video_to_mp4(info: VideoInfo, cfg: EngineConfig, tmp: Path, keep_audio: boo
                 progress.tick()
             log("      завершение кодирования...")
             enc.finish()
+        _check_count(info, progress.done, log)
 
 
 def _video_to_gif(info: VideoInfo, cfg: EngineConfig, tmp: Path, log: Log) -> None:
@@ -535,10 +700,10 @@ def _video_to_gif(info: VideoInfo, cfg: EngineConfig, tmp: Path, log: Log) -> No
         frames = dec.frames()
         first = _first_frame(frames)
         log("[1/2] Планирование сетки по первому кадру")
-        acfg, grid, glyphs = plan_animation(first, cfg, _gif_pixel_cap(cfg, total))
+        acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, total))
         log(_grid_line(grid))
         log("[2/2] Обработка кадров")
-        _write_gif(chain([first], frames), acfg, grid, glyphs, tmp, delay * 10, 0, total, log)
+        _write_gif(chain([first], frames), acfg, grid, glyphs, black_thr, tmp, delay * 10, 0, total, log)
 
 
 def convert_video(info: VideoInfo, cfg: EngineConfig | None = None, to_gif: bool = False,

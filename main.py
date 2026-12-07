@@ -34,7 +34,10 @@ def process_video(path: Path) -> None:
     audio = "есть" if info.has_audio else "нет"
     print(f"Обнаружен формат: видео MP4, {info.width}x{info.height}, {float(info.fps):.3f} кадров/с, "
           f"{info.duration:.1f} с, звук: {audio}")
-    if info.vfr:
+    if info.vfr_uncertain:
+        print("      Не удалось надёжно определить тип частоты кадров: видео будет приведено к постоянной "
+              "частоте (длительность и скорость сохранятся).")
+    elif info.vfr:
         print("      Переменная частота кадров: будет приведена к постоянной средней, "
               "длительность и скорость сохранятся.")
     to_gif = ask_choice("Формат результата:", ["MP4", "GIF (без звука)"]) == 2
