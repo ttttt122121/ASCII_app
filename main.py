@@ -7,6 +7,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from engine.config import DETAILED, STANDARD, EngineConfig, config_for_mode
 from engine.glyphs import FontError
 from engine.media import MediaError, convert_gif, convert_video, is_animated_gif, probe_video
 from engine.pipeline import run
@@ -29,6 +30,13 @@ def ask_choice(title: str, options: list[str]) -> int:
         print(f"Введите число от 1 до {len(options)}.")
 
 
+def ask_mode() -> EngineConfig:
+    """Выбор режима детализации; сам движок получает только готовую конфигурацию."""
+    choice = ask_choice("Режим детализации:", ["Стандартный",
+                                               "Детализированный (больше символов, обработка заметно дольше)"])
+    return config_for_mode(DETAILED if choice == 2 else STANDARD)
+
+
 def process_video(path: Path) -> None:
     info = probe_video(path)
     audio = "есть" if info.has_audio else "нет"
@@ -40,11 +48,12 @@ def process_video(path: Path) -> None:
     elif info.vfr:
         print("      Переменная частота кадров: будет приведена к постоянной средней, "
               "длительность и скорость сохранятся.")
+    cfg = ask_mode()
     to_gif = ask_choice("Формат результата:", ["MP4", "GIF (без звука)"]) == 2
     keep_audio = True
     if not to_gif and info.has_audio:
         keep_audio = ask_choice("Звук:", ["сохранить оригинальный", "удалить"]) == 1
-    convert_video(info, to_gif=to_gif, keep_audio=keep_audio)
+    convert_video(info, cfg, to_gif=to_gif, keep_audio=keep_audio)
 
 
 def main() -> int:
@@ -61,13 +70,13 @@ def main() -> int:
             raise FileNotFoundError(f"Файл не найден: {path}")
         suffix = path.suffix.lower()
         if suffix == ".gif" and is_animated_gif(path):
-            convert_gif(path)
+            convert_gif(path, ask_mode())
         elif suffix == ".mp4":
             process_video(path)
         else:
             if suffix == ".gif":
                 print("GIF без анимации обрабатывается как фотография (результат - PNG).")
-            run(path)
+            run(path, ask_mode())
     except FontError as exc:
         print(f"ОШИБКА (шрифт): {exc}")
         code = 2

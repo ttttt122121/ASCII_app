@@ -8,10 +8,12 @@ FFmpeg и FFprobe запускаются как отдельные програ�
 from __future__ import annotations
 
 import heapq
+import io
 import json
 import os
 import shutil
 import statistics
+import struct
 import subprocess
 import tempfile
 import threading
@@ -25,9 +27,10 @@ from itertools import chain
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
+import numpy as np
 from PIL import Image
 
-from .config import EngineConfig
+from .config import EngineConfig, output_tag
 from .pipeline import plan_animation, render_frame
 
 Log = Callable[[str], None]
@@ -96,7 +99,8 @@ class _Progress:
 def _paths(cfg: EngineConfig, src: Path, ext: str) -> tuple[Path, Path]:
     """(итоговый путь, временный путь рядом с ним). Итоговый файл появляется только при успехе."""
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
-    return cfg.output_dir / f"{src.stem}_ascii{ext}", cfg.output_dir / f".{src.stem}_ascii.partial{ext}"
+    tag = output_tag(cfg)
+    return cfg.output_dir / f"{src.stem}_ascii{tag}{ext}", cfg.output_dir / f".{src.stem}_ascii{tag}.partial{ext}"
 
 
 def _remove(path: Path) -> None:
@@ -112,14 +116,116 @@ def _quantize(img: Image.Image) -> Image.Image:
 
 
 def _gif_pixel_cap(cfg: EngineConfig, frames: int) -> int:
-    """Лимит пикселей кадра GIF: Pillow держит все кадры в памяти до записи файла."""
+    """Лимит пикселей кадра GIF.
+
+    Запись через Pillow держит все кадры в памяти до конца, поэтому лимит зависит от числа
+    кадров. Потоковая запись (детализированный режим) от числа кадров не зависит.
+    """
+    if cfg.gif_stream_writer:
+        return int(cfg.anim_gif_max_pixels)
     by_memory = cfg.anim_gif_memory_budget // max(1, frames)
     return int(max(cfg.anim_gif_min_pixels, min(cfg.anim_gif_max_pixels, by_memory)))
 
 
-def _grid_line(grid) -> str:
-    return (f"      сетка {grid.cols}x{grid.rows} символов, ячейка {grid.cell_w}x{grid.cell_h} px, "
-            f"кадр {grid.out_w}x{grid.out_h}")
+class _GifStreamWriter:
+    """Потоковая запись GIF: кадр кодируется (LZW - кодировщиком Pillow) и сразу пишется в файл.
+
+    Память не зависит от числа кадров: держатся только текущий и предыдущий кадры.
+    Каждый кадр пишется как область изменений (bbox) с собственной палитрой; полностью
+    одинаковые подряд идущие кадры объединяются с суммированием длительности. Длительности
+    хранятся в сотых долях секунды, как в формате GIF.
+    """
+
+    MAX_DELAY = 65535
+
+    def __init__(self, path: Path, width: int, height: int, loop: int | None) -> None:
+        self.width, self.height = width, height
+        self.frames_in = 0
+        self.frames_out = 0
+        self._prev: np.ndarray | None = None
+        self._pending: list | None = None     # [left, top, w, h, palette, lzw, interlace_flag, delay]
+        self._fh = open(path, "wb")
+        self._fh.write(b"GIF89a" + struct.pack("<HHBBB", width, height, 0x00, 0, 0))
+        if loop is not None:
+            self._fh.write(b"\x21\xff\x0bNETSCAPE2.0\x03\x01" + struct.pack("<H", loop) + b"\x00")
+
+    @staticmethod
+    def _encode(indexed: Image.Image) -> tuple[bytes, bytes, int]:
+        """(палитра, данные LZW с подблоками, флаг чересстрочности) для P-изображения."""
+        buf = io.BytesIO()
+        indexed.save(buf, format="GIF", interlace=False)
+        data = buf.getvalue()
+        if data[:6] not in (b"GIF87a", b"GIF89a"):
+            raise MediaError("Кодировщик GIF вернул неожиданные данные.")
+        pos, global_table = 13, b""
+        if data[10] & 0x80:
+            size = 3 * 2 ** ((data[10] & 7) + 1)
+            global_table, pos = data[pos:pos + size], pos + size
+        while True:
+            block = data[pos]
+            if block == 0x21:                         # расширение: пропускаем
+                pos += 2
+                while data[pos]:
+                    pos += data[pos] + 1
+                pos += 1
+            elif block == 0x2C:                       # описатель изображения
+                flags = data[pos + 9]
+                pos += 10
+                palette = global_table
+                if flags & 0x80:
+                    size = 3 * 2 ** ((flags & 7) + 1)
+                    palette, pos = data[pos:pos + size], pos + size
+                start = pos
+                pos += 1                              # минимальный размер кода LZW
+                while data[pos]:
+                    pos += data[pos] + 1
+                pos += 1
+                return palette, data[start:pos], flags & 0x40
+            else:
+                raise MediaError("Неожиданная структура GIF от кодировщика.")
+
+    def add(self, rgb: np.ndarray, indexed: Image.Image, delay: int) -> None:
+        """rgb - итоговый кадр (H, W, 3) uint8; indexed - тот же кадр в палитре; delay - в сотых долях с."""
+        self.frames_in += 1
+        delay = max(0, min(int(delay), self.MAX_DELAY))
+        box = (0, 0, self.width, self.height)
+        if self._prev is not None:
+            diff = (rgb != self._prev).any(axis=2)
+            if not diff.any():
+                if self._pending[7] + delay <= self.MAX_DELAY:
+                    self._pending[7] += delay         # такой же кадр: продлеваем предыдущий
+                    return
+                box = (0, 0, 1, 1)                    # слишком долгий кадр: запись из одного пикселя
+            else:
+                ys = np.flatnonzero(diff.any(axis=1))
+                xs = np.flatnonzero(diff.any(axis=0))
+                box = (int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1)
+        self._prev = rgb
+        crop = indexed if box == (0, 0, self.width, self.height) else indexed.crop(box)
+        palette, lzw, interlace = self._encode(crop)
+        self._flush()
+        self._pending = [box[0], box[1], box[2] - box[0], box[3] - box[1], palette, lzw, interlace, delay]
+
+    def _flush(self) -> None:
+        if self._pending is None:
+            return
+        left, top, w, h, palette, lzw, interlace, delay = self._pending
+        size_bits = (len(palette) // 3).bit_length() - 2
+        self._fh.write(b"\x21\xf9\x04\x04" + struct.pack("<H", delay) + b"\x00\x00")
+        self._fh.write(b"\x2c" + struct.pack("<HHHH", left, top, w, h) + bytes([0x80 | interlace | size_bits]))
+        self._fh.write(palette)
+        self._fh.write(lzw)
+        self.frames_out += 1
+        self._pending = None
+
+    def finish(self) -> None:
+        self._flush()
+        self._fh.write(b"\x3b")
+        self._fh.close()
+
+    def abort(self) -> None:
+        if not self._fh.closed:
+            self._fh.close()
 
 
 def _write_gif(
@@ -135,6 +241,9 @@ def _write_gif(
     log: Log,
 ) -> None:
     """Обрабатывает кадры (в потоках, по порядку) и пишет GIF во временный файл."""
+    if cfg.gif_stream_writer:
+        _write_gif_stream(frames, cfg, grid, glyphs, black_threshold, tmp, duration, loop, total, log)
+        return
     progress = _Progress(total, log, "кадры")
 
     def work(img: Image.Image) -> Image.Image:
@@ -154,6 +263,43 @@ def _write_gif(
         raise MediaError("В файле не найдено ни одного кадра.")
     extra = {} if loop is None else {"loop": loop}
     first.save(tmp, format="GIF", save_all=True, append_images=stream, duration=duration, **extra)
+
+
+def _write_gif_stream(
+    frames: Iterable[Image.Image],
+    cfg: EngineConfig,
+    grid,
+    glyphs,
+    black_threshold: float,
+    tmp: Path,
+    duration,
+    loop: int | None,
+    total: int | None,
+    log: Log,
+) -> None:
+    """Потоковая запись GIF: память не растёт с числом кадров (в отличие от записи через Pillow)."""
+    progress = _Progress(total, log, "кадры")
+
+    def work(img: Image.Image):
+        rendered = render_frame(img, grid, glyphs, cfg, black_threshold)
+        return np.asarray(rendered), _quantize(rendered)
+
+    writer = _GifStreamWriter(tmp, grid.out_w, grid.out_h, loop)
+    try:
+        for i, (rgb, indexed) in enumerate(_ordered_map(work, frames, _worker_count(cfg))):
+            ms = duration[i] if isinstance(duration, (list, tuple)) else duration
+            writer.add(rgb, indexed, int(ms / 10))
+            progress.tick()
+        if writer.frames_in == 0:
+            raise MediaError("В файле не найдено ни одного кадра.")
+        log("      запись GIF...")
+        writer.finish()
+    except BaseException:
+        writer.abort()
+        raise
+    if writer.frames_out != writer.frames_in:
+        log(f"      одинаковые подряд кадры объединены: {writer.frames_in} -> {writer.frames_out} "
+            "(длительность сохранена)")
 
 
 # ----------------------------------------------------------------------------- GIF
@@ -199,8 +345,7 @@ def convert_gif(path: Path, cfg: EngineConfig | None = None, log: Log = print) -
                 f"длительность {sum(durations) / 1000:.2f} с")
 
             log("[1/2] Планирование сетки по первому кадру")
-            acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, n))
-            log(_grid_line(grid))
+            acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, n), log)
 
             def frames() -> Iterator[Image.Image]:
                 yield first
@@ -673,8 +818,7 @@ def _video_to_mp4(info: VideoInfo, cfg: EngineConfig, tmp: Path, keep_audio: boo
         frames = dec.frames()
         first = _first_frame(frames)
         log("[1/2] Планирование сетки по первому кадру")
-        acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels)
-        log(_grid_line(grid))
+        acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels, log)
 
         log("[2/2] Обработка кадров")
         progress = _Progress(info.frames, log, "кадры")
@@ -700,8 +844,7 @@ def _video_to_gif(info: VideoInfo, cfg: EngineConfig, tmp: Path, log: Log) -> No
         frames = dec.frames()
         first = _first_frame(frames)
         log("[1/2] Планирование сетки по первому кадру")
-        acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, total))
-        log(_grid_line(grid))
+        acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, total), log)
         log("[2/2] Обработка кадров")
         _write_gif(chain([first], frames), acfg, grid, glyphs, black_thr, tmp, delay * 10, 0, total, log)
 

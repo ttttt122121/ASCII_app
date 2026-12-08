@@ -58,8 +58,27 @@ def _make_grid(cfg: EngineConfig, stats: ImageStats, cols: int, font_px: int, fo
     return GridLayout(cols=cols, rows=rows, cell_w=cw, cell_h=ch, tile_w=tw, tile_h=th)
 
 
-def plan_grid(stats: ImageStats, cfg: EngineConfig, font_file: Path) -> tuple[GridLayout, int]:
-    """Подбирает число символов в сетке и размер шрифта в PNG.
+@dataclass
+class GridDecision:
+    """Почему сетка получилась такой: для логов и диагностики."""
+
+    detail_cols: int      # колонок по детальности изображения
+    src_cap: int          # колонок по разрешению оригинала (min_src_px_per_cell)
+    max_cols: int         # верхняя граница колонок
+    cols_initial: int     # выбрано до учёта лимита размера кадра
+    limiter: str          # что ограничило число колонок до лимита размера кадра
+    font_initial: int     # размер шрифта до учёта лимита размера кадра
+    font_px: int
+    cols_final: int
+    pixel_limit: int      # лимит размера кадра, пикселей
+
+    @property
+    def pixel_limit_applied(self) -> bool:
+        return self.font_px != self.font_initial or self.cols_final != self.cols_initial
+
+
+def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path) -> tuple[GridLayout, int, GridDecision]:
+    """Подбирает число символов в сетке и размер шрифта в PNG и объясняет выбор.
 
     Число символов зависит от детальности и разрешения оригинала. Размер шрифта
     выбирается отдельно: он определяет только чёткость символов в PNG и размер
@@ -69,6 +88,12 @@ def plan_grid(stats: ImageStats, cfg: EngineConfig, font_file: Path) -> tuple[Gr
     src_cap = stats.width // cfg.min_src_px_per_cell
     cols = int(max(8, min(detail_cols, src_cap, cfg.max_cols)))
 
+    limits = {"детальность": detail_cols, "разрешение оригинала": src_cap, "максимум колонок": cfg.max_cols}
+    lowest = min(limits.values())
+    limiter = "минимум 8 колонок" if lowest < 8 else " и ".join(k for k, v in limits.items() if v == lowest)
+    cols_initial = cols
+    font_initial: int | None = None
+
     while True:
         # наименьший шрифт, при котором PNG не уже оригинала
         font_px = cfg.max_font_px
@@ -76,6 +101,8 @@ def plan_grid(stats: ImageStats, cfg: EngineConfig, font_file: Path) -> tuple[Gr
             if measure_cell(font_file, px)[0] * cols >= stats.width:
                 font_px = px
                 break
+        if font_initial is None:
+            font_initial = font_px
         # при превышении лимита сначала уменьшаем шрифт, потом число символов
         while True:
             grid = _make_grid(cfg, stats, cols, font_px, font_file)
@@ -83,5 +110,13 @@ def plan_grid(stats: ImageStats, cfg: EngineConfig, font_file: Path) -> tuple[Gr
                 break
             font_px -= 1
         if grid.out_pixels <= cfg.max_output_pixels or cols <= 8:
-            return grid, font_px
+            decision = GridDecision(detail_cols, src_cap, cfg.max_cols, cols_initial, limiter,
+                                    font_initial, font_px, cols, cfg.max_output_pixels)
+            return grid, font_px, decision
         cols = max(8, int(cols * 0.95))
+
+
+def plan_grid(stats: ImageStats, cfg: EngineConfig, font_file: Path) -> tuple[GridLayout, int]:
+    """Сетка и размер шрифта (без объяснения; см. plan_grid_explained)."""
+    grid, font_px, _ = plan_grid_explained(stats, cfg, font_file)
+    return grid, font_px

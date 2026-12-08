@@ -1,7 +1,7 @@
 """Конфигурация движка и геометрия сетки символов."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -116,6 +116,55 @@ class EngineConfig:
     mp4_preset: str = "medium"
     workers: int = 0                           # потоков обработки кадров: 0 = авто (до 4)
 
+    # --- режим детализации (см. config_for_mode) ---
+    detail_mode: str = "standard"     # "standard" | "detailed"
+    gif_stream_writer: bool = False   # потоковая запись GIF: память не зависит от числа кадров
+
     # --- вывод ---
     write_glyph_stats: bool = True
     png_compress_level: int = 6
+
+
+# ----------------------------------------------------------------------------- режимы детализации
+
+STANDARD = "standard"
+DETAILED = "detailed"
+MODE_LABELS = {STANDARD: "Стандартный", DETAILED: "Детализированный"}
+# Суффикс имени результата: стандартный режим пишет "имя_ascii.*" как раньше, детализированный
+# "имя_ascii_detailed.*", чтобы результаты разных режимов не перезаписывали друг друга.
+OUTPUT_TAGS = {STANDARD: "", DETAILED: "_detailed"}
+
+
+def output_tag(cfg: "EngineConfig") -> str:
+    return OUTPUT_TAGS.get(cfg.detail_mode, "")
+
+# Стандартный режим - значения по умолчанию EngineConfig (пустой набор: ничего не переопределяется).
+# Детализированный: в 1.5 раза больше колонок при любой детальности (180/720 против 120/480),
+# ограничение по оригиналу 2 px на символ вместо 4, больший лимит размера кадра для MP4 (4K UHD,
+# 3840x2160) и GIF, потоковая запись GIF.
+DETAIL_PRESETS: dict[str, dict] = {
+    STANDARD: {},
+    DETAILED: {
+        "min_cols": 180,
+        "max_cols": 720,
+        "min_src_px_per_cell": 2,
+        "anim_mp4_max_pixels": 8_294_400,
+        "anim_gif_max_pixels": 5_000_000,
+        "gif_stream_writer": True,
+    },
+}
+
+
+def config_for_mode(mode: str, base: EngineConfig | None = None) -> EngineConfig:
+    """Конфигурация для режима детализации.
+
+    Параметры, которыми управляют режимы, берутся из пресета режима либо возвращаются к
+    значениям по умолчанию; всё остальное (пути, шрифт и т.п.) копируется из base.
+    Единственная точка выбора режима: интерфейс (консоль, бот) только передаёт имя режима.
+    """
+    if mode not in DETAIL_PRESETS:
+        raise ValueError(f"Неизвестный режим детализации: {mode!r}")
+    defaults = EngineConfig()
+    controlled = {key for preset in DETAIL_PRESETS.values() for key in preset}
+    values = {key: DETAIL_PRESETS[mode].get(key, getattr(defaults, key)) for key in controlled}
+    return replace(base or EngineConfig(), detail_mode=mode, **values)

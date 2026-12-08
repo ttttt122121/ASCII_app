@@ -10,9 +10,9 @@ from typing import Callable
 import numpy as np
 from PIL import Image
 
-from .analysis import analyze, plan_grid
+from .analysis import GridDecision, analyze, plan_grid_explained
 from .color import adjust_cells, black_cells, quantize_colors
-from .config import EngineConfig, GridLayout
+from .config import MODE_LABELS, EngineConfig, GridLayout, output_tag
 from .glyphs import GlyphSet, build_glyph_set, resolve_font_path
 from .matcher import select_symbols
 from .preprocess import build_cells, load_image
@@ -50,6 +50,25 @@ def write_glyph_stats(path: Path, counts: dict[str, int], glyphs: GlyphSet) -> N
                 "" if ch == " " else f"{n / max(drawn, 1):.6f}",
                 f"{glyphs.density[i]:.4f}",
             ])
+
+
+def describe_plan(cfg: EngineConfig, grid: GridLayout, d: GridDecision) -> list[str]:
+    """Строки лога: режим и почему сетка получилась именно такой."""
+    lines = [
+        f"      режим: {MODE_LABELS.get(cfg.detail_mode, cfg.detail_mode)}",
+        f"      колонки: по детальности {d.detail_cols}, по разрешению оригинала {d.src_cap} "
+        f"(не меньше {cfg.min_src_px_per_cell} px на символ), максимум {d.max_cols} "
+        f"-> {d.cols_initial} (ограничило: {d.limiter})",
+    ]
+    if d.pixel_limit_applied:
+        lines.append(f"      лимит размера кадра {d.pixel_limit / 1e6:.1f} МП: шрифт {d.font_initial} -> {d.font_px} px, "
+                     f"колонок {d.cols_initial} -> {d.cols_final}")
+    else:
+        lines.append(f"      лимит размера кадра {d.pixel_limit / 1e6:.1f} МП сетку не ограничивал")
+    lines.append(f"      сетка {grid.cols}x{grid.rows} = {grid.cols * grid.rows} символов, "
+                 f"ячейка {grid.cell_w}x{grid.cell_h} px, кадр {grid.out_w}x{grid.out_h} "
+                 f"({grid.out_pixels / 1e6:.1f} МП)")
+    return lines
 
 
 def convert_frame(
@@ -90,7 +109,7 @@ def convert_frame(
 
 
 def plan_animation(
-    first: Image.Image, cfg: EngineConfig, max_pixels: int
+    first: Image.Image, cfg: EngineConfig, max_pixels: int, log: Callable[[str], None] | None = None
 ) -> tuple[EngineConfig, GridLayout, GlyphSet, float]:
     """Параметры для всей анимации - один раз, по первому кадру.
 
@@ -101,8 +120,13 @@ def plan_animation(
     acfg = replace(cfg, max_output_pixels=max_pixels)
     font_file = resolve_font_path(acfg.font_path)
     stats = analyze(first, acfg)
-    grid, font_px = plan_grid(stats, acfg, font_file)
+    grid, font_px, decision = plan_grid_explained(stats, acfg, font_file)
     glyphs = build_glyph_set(font_file, font_px)
+    if log:
+        log(f"      исходный кадр {stats.width}x{stats.height}, детальность {stats.detail:.2f}, "
+            f"порог чёрного {stats.black_threshold:.0f}/255")
+        for line in describe_plan(acfg, grid, decision):
+            log(line)
     return acfg, grid, glyphs, stats.black_threshold
 
 
@@ -129,10 +153,10 @@ def run(input_path: Path, cfg: EngineConfig | None = None, log: Callable[[str], 
         f"порог чёрного {stats.black_threshold:.0f}/255")
 
     log("[2/6] Планирование сетки и подготовка глифов")
-    grid, font_px = plan_grid(stats, cfg, font_file)
+    grid, font_px, decision = plan_grid_explained(stats, cfg, font_file)
     glyphs = build_glyph_set(font_file, font_px)
-    log(f"      сетка {grid.cols}x{grid.rows} символов, ячейка {grid.cell_w}x{grid.cell_h} px, "
-        f"PNG {grid.out_w}x{grid.out_h} ({grid.out_pixels / 1e6:.1f} МП)")
+    for line in describe_plan(cfg, grid, decision):
+        log(line)
 
     last = [-1]
 
@@ -145,13 +169,13 @@ def run(input_path: Path, cfg: EngineConfig | None = None, log: Callable[[str], 
     image, idx = convert_frame(img, stats.black_threshold, grid, glyphs, cfg, log, progress)
     del img
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
-    out_path = cfg.output_dir / f"{input_path.stem}_ascii.png"
+    out_path = cfg.output_dir / f"{input_path.stem}_ascii{output_tag(cfg)}.png"
     image.save(out_path, format="PNG", compress_level=cfg.png_compress_level)
 
     counts = glyph_usage(idx, glyphs)
     stats_path = None
     if cfg.write_glyph_stats:
-        stats_path = cfg.output_dir / f"{input_path.stem}_ascii_glyph_stats.csv"
+        stats_path = cfg.output_dir / f"{input_path.stem}_ascii{output_tag(cfg)}_glyph_stats.csv"
         write_glyph_stats(stats_path, counts, glyphs)
 
     elapsed = time.perf_counter() - t0
