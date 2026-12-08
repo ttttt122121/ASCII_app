@@ -9,7 +9,8 @@ from pathlib import Path
 
 from engine.config import DETAILED, STANDARD, EngineConfig, config_for_mode
 from engine.glyphs import FontError
-from engine.media import MediaError, convert_gif, convert_video, is_animated_gif, probe_video
+from engine.media import (ConversionCancelled, GifPlan, MediaError, convert_gif, convert_video,
+                          is_animated_gif, probe_video)
 from engine.pipeline import run
 
 
@@ -37,6 +38,16 @@ def ask_mode() -> EngineConfig:
     return config_for_mode(DETAILED if choice == 2 else STANDARD)
 
 
+def confirm_truncation(plan: GifPlan) -> bool:
+    """Предупреждение о длительности GIF; вызывается движком только если источник длиннее лимита."""
+    limit = f"{plan.limit_seconds:g}"
+    print(f"Исходный файл длится {plan.source_seconds:.1f} с.")
+    choice = ask_choice(f"Внимание: GIF ограничен длительностью {limit} секунд. При продолжении будет обработана "
+                        f"только первая часть исходного файла длительностью {limit} секунд. Продолжить?",
+                        ["Продолжить", "Отмена"])
+    return choice == 1
+
+
 def process_video(path: Path) -> None:
     info = probe_video(path)
     audio = "есть" if info.has_audio else "нет"
@@ -48,12 +59,15 @@ def process_video(path: Path) -> None:
     elif info.vfr:
         print("      Переменная частота кадров: будет приведена к постоянной средней, "
               "длительность и скорость сохранятся.")
+    to_gif = ask_choice("Формат результата:", ["MP4", "GIF (без звука, до 5 секунд, стандартный режим)"]) == 2
+    if to_gif:
+        convert_video(info, EngineConfig(), to_gif=True, confirm=confirm_truncation)
+        return
     cfg = ask_mode()
-    to_gif = ask_choice("Формат результата:", ["MP4", "GIF (без звука)"]) == 2
     keep_audio = True
-    if not to_gif and info.has_audio:
+    if info.has_audio:
         keep_audio = ask_choice("Звук:", ["сохранить оригинальный", "удалить"]) == 1
-    convert_video(info, cfg, to_gif=to_gif, keep_audio=keep_audio)
+    convert_video(info, cfg, to_gif=False, keep_audio=keep_audio)
 
 
 def main() -> int:
@@ -70,7 +84,7 @@ def main() -> int:
             raise FileNotFoundError(f"Файл не найден: {path}")
         suffix = path.suffix.lower()
         if suffix == ".gif" and is_animated_gif(path):
-            convert_gif(path, ask_mode())
+            convert_gif(path, EngineConfig(), confirm=confirm_truncation)
         elif suffix == ".mp4":
             process_video(path)
         else:
@@ -80,6 +94,8 @@ def main() -> int:
     except FontError as exc:
         print(f"ОШИБКА (шрифт): {exc}")
         code = 2
+    except ConversionCancelled:
+        print("Операция отменена. Файлы не созданы.")
     except MediaError as exc:
         print(f"ОШИБКА: {exc}")
         code = 5

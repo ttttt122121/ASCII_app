@@ -10,6 +10,7 @@ from __future__ import annotations
 import heapq
 import io
 import json
+import math
 import os
 import shutil
 import statistics
@@ -23,14 +24,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 import numpy as np
 from PIL import Image
 
-from .config import EngineConfig, output_tag
+from .config import STANDARD, EngineConfig, config_for_mode, output_tag
 from .pipeline import plan_animation, render_frame
 
 Log = Callable[[str], None]
@@ -48,6 +49,43 @@ FFMPEG_DOWNLOAD_HINT = (
 
 class MediaError(RuntimeError):
     """Ошибка обработки GIF/видео (понятное пользователю сообщение)."""
+
+
+class ConversionCancelled(Exception):
+    """Конвертация отменена до начала обработки (confirm вернул False). Файлы не создаются."""
+
+
+# Предупреждение об обрезке показывается, только если источник длиннее лимита больше чем на эту
+# величину (один кадр GIF при 20 кадрах/с): ролик "на 5 секунд" с частотой 29.97 длится 5.005 с.
+# Результат при этом всё равно ограничивается ровно лимитом.
+GIF_WARN_TOLERANCE = 0.05
+
+
+@dataclass
+class GifPlan:
+    """Что будет сделано с источником; передаётся в confirm() перед началом обработки."""
+
+    source_seconds: float
+    output_seconds: float
+    limit_seconds: float
+    truncated: bool          # True: источник заметно длиннее лимита, обрабатывается только его начало
+
+
+def _gif_plan(source_seconds: float, cfg: EngineConfig) -> GifPlan:
+    limit = cfg.gif_max_seconds
+    return GifPlan(source_seconds, min(source_seconds, limit), limit, source_seconds > limit + GIF_WARN_TOLERANCE)
+
+
+def _limit_durations(durations_ms: list[int], limit_ms: int) -> list[int]:
+    """Длительности кадров, суммарно не больше limit_ms; последний кадр при необходимости сокращается."""
+    out, total = [], 0
+    for d in durations_ms:
+        if total >= limit_ms:
+            break
+        d = min(d, limit_ms - total)
+        out.append(d)
+        total += d
+    return out
 
 
 # ----------------------------------------------------------------------------- общие утилиты
@@ -323,12 +361,18 @@ def _gif_rgb(im: Image.Image) -> Image.Image:
     return im.convert("RGB")
 
 
-def convert_gif(path: Path, cfg: EngineConfig | None = None, log: Log = print) -> Path:
-    cfg = cfg or EngineConfig()
+def convert_gif(path: Path, cfg: EngineConfig | None = None, log: Log = print,
+                confirm: Callable[[GifPlan], bool] | None = None) -> Path:
+    """GIF -> GIF. Всегда стандартный режим; длительность результата не больше cfg.gif_max_seconds.
+
+    confirm(plan) вызывается до начала обработки и только если источник заметно длиннее лимита;
+    False отменяет конвертацию (ConversionCancelled, файлы не создаются). Движок сам ничего не спрашивает.
+    """
+    cfg = config_for_mode(STANDARD, cfg or EngineConfig())      # GIF не использует детализированный режим
     path = Path(path)
     t0 = time.perf_counter()
-    out, tmp = _paths(cfg, path, ".gif")
     log("Обнаружен формат: анимированный GIF")
+    out = tmp = None
     try:
         with Image.open(path) as im:
             n = getattr(im, "n_frames", 1)
@@ -339,25 +383,39 @@ def convert_gif(path: Path, cfg: EngineConfig | None = None, log: Log = print) -
             for i in range(n):
                 im.seek(i)
                 durations.append(int(im.info.get("duration", 0) or 0))
+
+            limit_ms = int(round(cfg.gif_max_seconds * 1000))
+            plan = _gif_plan(sum(durations) / 1000, cfg)
+            if plan.truncated and confirm is not None and not confirm(plan):
+                raise ConversionCancelled("Конвертация отменена.")
+            out, tmp = _paths(cfg, path, ".gif")          # файлы создаются только после подтверждения
+
+            if sum(durations) > limit_ms:                  # граница лимита: последний кадр сокращается
+                durations = _limit_durations(durations, limit_ms)
+            m = len(durations)
             im.seek(0)
             first = _gif_rgb(im)
             log(f"      кадров: {n}, размер {im.width}x{im.height}, "
-                f"длительность {sum(durations) / 1000:.2f} с")
+                f"длительность {plan.source_seconds:.2f} с")
+            if m < n or sum(durations) / 1000 < plan.source_seconds:
+                log(f"      обрабатываются первые {sum(durations) / 1000:.2f} с (лимит {cfg.gif_max_seconds:g} с): "
+                    f"{m} кадров из {n}")
 
             log("[1/2] Планирование сетки по первому кадру")
-            acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, n), log)
+            acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, m), log)
 
             def frames() -> Iterator[Image.Image]:
                 yield first
-                for i in range(1, n):
+                for i in range(1, m):
                     im.seek(i)
                     yield _gif_rgb(im)
 
             log("[2/2] Обработка кадров")
-            _write_gif(frames(), acfg, grid, glyphs, black_thr, tmp, durations, loop, n, log)
+            _write_gif(frames(), acfg, grid, glyphs, black_thr, tmp, durations, loop, m, log)
         os.replace(tmp, out)
     except BaseException:
-        _remove(tmp)
+        if tmp is not None:
+            _remove(tmp)
         raise
     log(f"Готово за {time.perf_counter() - t0:.1f} с.")
     log(f"Результат: {out}")
@@ -650,9 +708,12 @@ def _has_encoder(ffmpeg: str, name: str) -> bool:
 class _Decoder:
     """FFmpeg-процесс: декодирует видео в поток сырых RGB-кадров (stdout)."""
 
-    def __init__(self, info: VideoInfo, vf: str | None) -> None:
+    def __init__(self, info: VideoInfo, vf: str | None, limit_seconds: float | None = None) -> None:
         self.w, self.h = info.width, info.height
-        cmd = [info.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(info.path)]
+        cmd = [info.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        if limit_seconds is not None:
+            cmd += ["-t", f"{limit_seconds:.3f}"]          # читать и декодировать только начало видео
+        cmd += ["-i", str(info.path)]
         if vf:
             cmd += ["-vf", vf]
         # rawvideo по умолчанию работает в режиме постоянной частоты: FFmpeg дублирует или
@@ -838,20 +899,44 @@ def _video_to_mp4(info: VideoInfo, cfg: EngineConfig, tmp: Path, keep_audio: boo
 def _video_to_gif(info: VideoInfo, cfg: EngineConfig, tmp: Path, log: Log) -> None:
     # частота GIF кратна 1/100 с (длительность кадра в сотых долях секунды)
     delay = max(2, round(100 / min(float(info.fps), cfg.gif_max_fps)))
-    total = max(1, round(info.duration * 100 / delay))
+    limit_cs = int(round(cfg.gif_max_seconds * 100))
+    duration: int | list[int] = delay * 10
+    decode_limit = None
+    if info.duration * 100 > limit_cs:
+        # Источник длиннее лимита: ровно n кадров по delay, а последний получает остаток до границы.
+        # Декодеру даётся запас в один кадр GIF (-t чуть больше лимита): иначе FFmpeg может не отдать
+        # последний кадр у границы. Лишнее не обрабатывается: берутся только первые n кадров.
+        total = math.ceil(limit_cs / delay)
+        duration = [delay * 10] * (total - 1) + [(limit_cs - delay * (total - 1)) * 10]
+        decode_limit = cfg.gif_max_seconds + delay / 100
+        log(f"      исходник {info.duration:.2f} с, обрабатываются первые {cfg.gif_max_seconds:g} с")
+    else:
+        total = max(1, round(info.duration * 100 / delay))
     log(f"      GIF: {100 / delay:.2f} кадров/с, примерно {total} кадров")
-    with _Decoder(info, f"fps=100/{delay}") as dec:
+    with _Decoder(info, f"fps=100/{delay}", decode_limit) as dec:
         frames = dec.frames()
         first = _first_frame(frames)
         log("[1/2] Планирование сетки по первому кадру")
         acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, total), log)
         log("[2/2] Обработка кадров")
-        _write_gif(chain([first], frames), acfg, grid, glyphs, black_thr, tmp, delay * 10, 0, total, log)
+        capped = islice(chain([first], frames), total) if decode_limit is not None else chain([first], frames)
+        _write_gif(capped, acfg, grid, glyphs, black_thr, tmp, duration, 0, total, log)
 
 
 def convert_video(info: VideoInfo, cfg: EngineConfig | None = None, to_gif: bool = False,
-                  keep_audio: bool = True, log: Log = print) -> Path:
+                  keep_audio: bool = True, log: Log = print,
+                  confirm: Callable[[GifPlan], bool] | None = None) -> Path:
+    """MP4 -> MP4 или GIF. GIF: всегда стандартный режим, длительность не больше cfg.gif_max_seconds.
+
+    confirm(plan) (только для GIF) вызывается до начала обработки и только если видео заметно длиннее
+    лимита; False отменяет конвертацию (ConversionCancelled, файлы не создаются).
+    """
     cfg = cfg or EngineConfig()
+    if to_gif:
+        cfg = config_for_mode(STANDARD, cfg)                       # GIF не использует детализированный режим
+        plan = _gif_plan(info.duration, cfg)
+        if plan.truncated and confirm is not None and not confirm(plan):
+            raise ConversionCancelled("Конвертация отменена.")
     t0 = time.perf_counter()
     out, tmp = _paths(cfg, info.path, ".gif" if to_gif else ".mp4")
     try:

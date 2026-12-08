@@ -329,16 +329,17 @@ class ModesIntegrationTests(unittest.TestCase):
                 durations.append(f.info["duration"])
             return im.n_frames, durations, im.info.get("loop"), im.size
 
-    def test_gif_both_modes_keep_frames_durations_loop(self):
+    def test_gif_always_standard_mode_even_with_detailed_config(self):
         grids = {}
         for mode in (STANDARD, DETAILED):
             log = []
             out = media.convert_gif(self.gif, make_cfg(mode, self.out("гиф-" + mode)), log=log.append)
             n, durations, loop, _ = self.gif_info(out)
             self.assertEqual((n, durations, loop), (6, [100, 200, 50, 300, 100, 70], 2), mode)
+            self.assertEqual(out.name, "анимация_ascii.gif", mode)          # без суффикса _detailed
             grids[mode] = grid_from_log(log)
-        self.assertEqual(grids[STANDARD][0], 100)           # 400 // 4
-        self.assertEqual(grids[DETAILED][0], 200)           # 400 // 2
+        self.assertEqual(grids[STANDARD][0], 100)                           # 400 // 4
+        self.assertEqual(grids[DETAILED], grids[STANDARD])                  # детализированный не применяется
 
     def test_gif_detailed_is_deterministic_and_decodable_by_ffmpeg(self):
         paths = [media.convert_gif(self.gif, make_cfg(DETAILED, self.out(f"гиф-дет-{i}")), log=lambda m: None)
@@ -370,43 +371,6 @@ class ModesIntegrationTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     media.convert_gif(self.gif, make_cfg(mode, out), log=lambda m: None)
             self.assertEqual(list(out.iterdir()), [], mode)
-
-    def test_gif_stream_memory_does_not_grow_with_frame_count(self):
-        """Пиковая память (RSS) процесса не растёт с числом кадров при потоковой записи.
-
-        tracemalloc не видит память изображений Pillow, поэтому замеряется RSS дочернего процесса.
-        Запись через Pillow (стандартный режим) для сравнения растёт примерно на 40 МБ на 50 кадров.
-        """
-        try:
-            import resource  # noqa: F401  (на Windows модуля нет: тест пропускается)
-        except ImportError:
-            self.skipTest("нет модуля resource")
-        child = (
-            "import sys, resource\n"
-            "root, font, family, src, out = sys.argv[1:6]\n"
-            "sys.path.insert(0, root)\n"
-            "from pathlib import Path\n"
-            "import engine.glyphs as G\n"
-            "G.EXPECTED_FAMILY = family\n"
-            "from engine.config import EngineConfig, config_for_mode\n"
-            "from engine import media\n"
-            "cfg = config_for_mode('detailed', EngineConfig(font_path=Path(font), output_dir=Path(out), workers=1))\n"
-            "media.convert_gif(Path(src), cfg, log=lambda m: None)\n"
-            "print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n"
-        )
-        peaks = {}
-        for n in (10, 60):
-            frames = [textured(400, 300, 100 + i, shift=i * 5) for i in range(n)]
-            path = self.src / f"память{n}.gif"
-            frames[0].save(path, save_all=True, append_images=frames[1:], duration=50, loop=0)
-            del frames
-            r = subprocess.run([sys.executable, "-c", child, str(Path(__file__).resolve().parent.parent), str(FONT),
-                                glyphs_mod.EXPECTED_FAMILY, str(path), str(self.out(f"память-{n}"))],
-                               capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            kib = int(r.stdout.strip().splitlines()[-1])
-            peaks[n] = kib / 1024 if sys.platform != "darwin" else kib / 1024 / 1024     # МБ
-        self.assertLess(peaks[60] - peaks[10], 25.0, peaks)
 
     # -- MP4
     def test_mp4_both_modes_keep_fps_duration_audio(self):
@@ -455,8 +419,9 @@ class ModesIntegrationTests(unittest.TestCase):
             self.assertEqual(sorted(p.suffix for p in out_dir.iterdir()), [".gif"], mode)   # в output только GIF
             n, durations, loop, _ = self.gif_info(out)
             self.assertEqual((n, sum(durations)), (10, 2000), mode)                         # 5 кадров/с * 2 с
+            self.assertEqual(out.name, "видео звук_ascii.gif", mode)                        # без _detailed
             grids[mode] = grid_from_log(log)
-        self.assertGreater(grids[DETAILED][0], grids[STANDARD][0])
+        self.assertEqual(grids[DETAILED], grids[STANDARD])      # GIF всегда стандартный режим
 
     def test_mp4_to_gif_error_removes_temp_files(self):
         real = media.render_frame
@@ -475,6 +440,101 @@ class ModesIntegrationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 media.convert_video(info, make_cfg(DETAILED, out), to_gif=True, log=lambda m: None)
         self.assertEqual(list(out.iterdir()), [])
+
+
+@unittest.skipUnless(CAN_RUN, "нужны ffmpeg, ffprobe и шрифт")
+class GifDurationLimitTests(unittest.TestCase):
+    """Ограничение GIF 5 секундами (GIF -> GIF и MP4 -> GIF), подтверждение и отмена."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="лимит гиф "))
+        cls.long_video = cls.tmp / "длинное видео.mp4"          # 8 с, 15 кадров/с -> GIF по 7 сотых секунды
+        ff("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15:duration=8", "-c:v", "libx264",
+           "-pix_fmt", "yuv420p", str(cls.long_video))
+        cls.short_video = cls.tmp / "короткое видео.mp4"        # 4 с
+        ff("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=4", "-c:v", "libx264",
+           "-pix_fmt", "yuv420p", str(cls.short_video))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def gif(self, name, durations):
+        frames = [textured(120, 90, 50 + i, shift=i * 9) for i in range(len(durations))]
+        path = self.tmp / name
+        frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations, loop=3)
+        return path
+
+    def durations(self, path):
+        with Image.open(path) as im:
+            return [f.info["duration"] for f in ImageSequence.Iterator(im)], im.info.get("loop")
+
+    def run_gif(self, src, out_name, confirm=None, mode=STANDARD):
+        cfg = make_cfg(mode, self.tmp / out_name)
+        return media.convert_gif(src, cfg, log=lambda m: None, confirm=confirm), cfg
+
+    def test_gif_up_to_limit_needs_no_confirmation(self):
+        for name, durs in (("короткий.gif", [1000, 2000]), ("ровно пять.gif", [2000, 3000])):
+            confirm = mock.Mock(return_value=True)
+            out, _ = self.run_gif(self.gif(name, durs), "до-лимита", confirm)
+            confirm.assert_not_called()
+            self.assertEqual(self.durations(out)[0], durs)
+
+    def test_gif_over_limit_is_confirmed_and_last_frame_trimmed(self):
+        plans = []
+        out, _ = self.run_gif(self.gif("длинный.gif", [2000, 2000, 3000, 4000]), "сверх-лимита",
+                              lambda plan: plans.append(plan) or True)
+        self.assertEqual(len(plans), 1)
+        self.assertTrue(plans[0].truncated)
+        self.assertAlmostEqual(plans[0].source_seconds, 11.0)
+        durations, loop = self.durations(out)
+        self.assertEqual(durations, [2000, 2000, 1000])         # граница 5 с внутри третьего кадра; четвёртый не обработан
+        self.assertEqual(loop, 3)
+
+    def test_gif_cancel_creates_no_files(self):
+        out_dir = self.tmp / "отмена-гиф"
+        with self.assertRaises(media.ConversionCancelled):
+            media.convert_gif(self.gif("отмена.gif", [4000, 4000]), make_cfg(STANDARD, out_dir),
+                              log=lambda m: None, confirm=lambda plan: False)
+        self.assertFalse(out_dir.exists())
+
+    def test_mp4_to_gif_over_limit_exact_five_seconds_direct_decode(self):
+        real_popen = subprocess.Popen
+        commands, plans = [], []
+
+        def spy(cmd, *a, **k):
+            commands.append(list(cmd))
+            return real_popen(cmd, *a, **k)
+
+        info = media.probe_video(self.long_video)
+        cfg = make_cfg(DETAILED, self.tmp / "видео-сверх")           # детализированный конфиг игнорируется
+        with mock.patch.object(subprocess, "Popen", spy):
+            out = media.convert_video(info, cfg, to_gif=True, log=lambda m: None,
+                                      confirm=lambda plan: plans.append(plan) or True)
+        self.assertEqual(out.name, "длинное видео_ascii.gif")
+        self.assertTrue(plans and plans[0].truncated)
+        self.assertFalse(any("libx264" in c for cmd in commands for c in cmd))     # промежуточного MP4 нет
+        decode = [cmd for cmd in commands if "rawvideo" in cmd][0]
+        self.assertEqual(decode[decode.index("-t") + 1], "5.070")                   # декодирование только начала
+        durations, loop = self.durations(out)
+        self.assertEqual(len(durations), 72)                                        # ceil(500 / 7)
+        self.assertEqual(durations[:-1], [70] * 71)
+        self.assertEqual(durations[-1], 30)                                         # последний кадр доведён до границы
+        self.assertEqual(sum(durations), 5000)
+
+    def test_mp4_to_gif_cancel_creates_no_files_and_short_video_needs_no_confirmation(self):
+        out_dir = self.tmp / "видео-отмена"
+        with self.assertRaises(media.ConversionCancelled):
+            media.convert_video(media.probe_video(self.long_video), make_cfg(STANDARD, out_dir), to_gif=True,
+                                log=lambda m: None, confirm=lambda plan: False)
+        self.assertFalse(out_dir.exists())
+
+        confirm = mock.Mock(return_value=True)
+        out = media.convert_video(media.probe_video(self.short_video), make_cfg(STANDARD, self.tmp / "видео-короткое"),
+                                  to_gif=True, log=lambda m: None, confirm=confirm)
+        confirm.assert_not_called()
+        self.assertEqual(sum(self.durations(out)[0]), 4000)
 
 
 if __name__ == "__main__":
