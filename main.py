@@ -1,5 +1,6 @@
 """Точка входа: python main.py [путь_к_файлу]
 
+
 Фотография (PNG/JPG и т.п.) -> PNG. Анимированный GIF -> GIF. Видео MP4 -> MP4 или GIF.
 """
 from __future__ import annotations
