@@ -32,6 +32,7 @@ import numpy as np
 from PIL import Image
 
 from .config import STANDARD, EngineConfig, config_for_mode, output_tag
+from .gifenc import GifPalette, GifWriter
 from .pipeline import plan_animation, render_frame
 
 Log = Callable[[str], None]
@@ -54,6 +55,11 @@ class MediaError(RuntimeError):
 class ConversionCancelled(Exception):
     """Конвертация отменена до начала обработки (confirm вернул False). Файлы не создаются."""
 
+
+# GIF -> GIF записывается новым кодировщиком (engine/gifenc.py): общая палитра, прозрачная дельта, допуск.
+GIF_PALETTE_COLORS = 256
+GIF_PALETTE_SAMPLES = 12      # палитра строится не более чем по стольким равномерно выбранным кадрам
+GIF_TOLERANCE = 8             # допуск изменения цвета (макс. разница канала), см. GifWriter
 
 # Предупреждение об обрезке показывается, только если источник длиннее лимита больше чем на эту
 # величину (один кадр GIF при 20 кадрах/с): ролик "на 5 секунд" с частотой 29.97 длится 5.005 с.
@@ -401,17 +407,49 @@ def convert_gif(path: Path, cfg: EngineConfig | None = None, log: Log = print,
                 log(f"      обрабатываются первые {sum(durations) / 1000:.2f} с (лимит {cfg.gif_max_seconds:g} с): "
                     f"{m} кадров из {n}")
 
-            log("[1/2] Планирование сетки по первому кадру")
+            log("[1/3] Планирование сетки по первому кадру")
             acfg, grid, glyphs, black_thr = plan_animation(first, cfg, _gif_pixel_cap(cfg, m), log)
+            workers = _worker_count(acfg)
 
-            def frames() -> Iterator[Image.Image]:
-                yield first
-                for i in range(1, m):
+            def render(img: Image.Image) -> np.ndarray:
+                return np.asarray(render_frame(img, grid, glyphs, acfg, black_thr))
+
+            # Общая палитра: отрисовываются только выбранные кадры (не больше GIF_PALETTE_SAMPLES), в памяти
+            # остаются лишь они. Кадры исходника читаются по индексу, поэтому остальные не хранятся.
+            picks = sorted(set(np.linspace(0, m - 1, min(GIF_PALETTE_SAMPLES, m)).round().astype(int).tolist()))
+            log(f"[2/3] Построение общей палитры по {len(picks)} кадрам")
+
+            def sample_frames() -> Iterator[Image.Image]:
+                for i in picks:
                     im.seek(i)
                     yield _gif_rgb(im)
 
-            log("[2/2] Обработка кадров")
-            _write_gif(frames(), acfg, grid, glyphs, black_thr, tmp, durations, loop, m, log)
+            palette = GifPalette.build(list(_ordered_map(render, sample_frames(), workers)),
+                                       colors=GIF_PALETTE_COLORS, max_samples=GIF_PALETTE_SAMPLES)
+
+            # Основной проход: кадры читаются, отрисовываются и отображаются на палитру в потоках (по порядку),
+            # запись - последовательно. Длительности GIF хранятся в сотых долях секунды.
+            log("[3/3] Обработка и запись кадров")
+            progress = _Progress(m, log, "кадры")
+            cs = [d // 10 for d in durations]
+
+            def frames() -> Iterator[tuple[Image.Image, int]]:
+                im.seek(0)
+                for i in range(m):
+                    if i:
+                        im.seek(i)
+                    yield _gif_rgb(im), cs[i]
+
+            def work(item: tuple[Image.Image, int]) -> tuple[np.ndarray, int]:
+                return palette.map(render(item[0])), item[1]
+
+            with GifWriter(tmp, grid.out_w, grid.out_h, palette, loop=loop, tolerance=GIF_TOLERANCE) as gif:
+                for idx, delay in _ordered_map(work, frames(), workers):
+                    gif.add_indexed(idx, delay)
+                    progress.tick()
+            if gif.frames_out != gif.frames_in:
+                log(f"      одинаковые подряд кадры объединены: {gif.frames_in} -> {gif.frames_out} "
+                    "(длительность сохранена)")
         os.replace(tmp, out)
     except BaseException:
         if tmp is not None:
