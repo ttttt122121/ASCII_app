@@ -140,10 +140,10 @@ class _Progress:
             self.log(f"      {self.label}: {self.done}")
 
 
-def _paths(cfg: EngineConfig, src: Path, ext: str) -> tuple[Path, Path]:
+def _paths(cfg: EngineConfig, src: Path, ext: str, suffix: str = "") -> tuple[Path, Path]:
     """(итоговый путь, временный путь рядом с ним). Итоговый файл появляется только при успехе."""
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
-    tag = output_tag(cfg)
+    tag = output_tag(cfg) + suffix
     return cfg.output_dir / f"{src.stem}_ascii{tag}{ext}", cfg.output_dir / f".{src.stem}_ascii{tag}.partial{ext}"
 
 
@@ -909,29 +909,41 @@ def _check_count(info: VideoInfo, done: int, log: Log) -> None:
             "Исходный файл мог быть повреждён или оборван.")
 
 
-def _video_to_mp4(info: VideoInfo, cfg: EngineConfig, tmp: Path, keep_audio: bool, log: Log) -> None:
+def _video_to_mp4(info: VideoInfo, cfg: EngineConfig, tmp: Path, keep_audio: bool, log: Log,
+                  limit_seconds: float | None = None) -> None:
     # CFR: кадры берутся как есть (passthrough);
-    # VFR: приводятся к постоянной частоте, длительность и скорость сохраняются
+    # VFR: приводятся к постоянной частоте, длительность и скорость сохраняются.
+    # limit_seconds (режим анимации): только первые limit_seconds секунд, не больше floor(limit * fps) кадров,
+    # поэтому длительность результата не превышает лимит.
     vf = f"fps={info.fps.numerator}/{info.fps.denominator}" if info.vfr else None
-    with _Decoder(info, vf) as dec:
+    cap = decode_limit = None
+    if limit_seconds is not None and info.duration > limit_seconds:
+        cap = max(1, math.floor(limit_seconds * float(info.fps) + 1e-9))
+        decode_limit = limit_seconds + 1.0 / float(info.fps)      # запас в один кадр: нужное число кадров гарантировано
+        log(f"      исходник {info.duration:.2f} с, обрабатываются первые {limit_seconds:g} с ({cap} кадров)")
+    with _Decoder(info, vf, decode_limit) as dec:
         frames = dec.frames()
         first = _first_frame(frames)
         log("[1/2] Планирование сетки по первому кадру")
         acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels, log)
 
         log("[2/2] Обработка кадров")
-        progress = _Progress(info.frames, log, "кадры")
+        progress = _Progress(cap or info.frames, log, "кадры")
 
         def work(img: Image.Image) -> bytes:
             return render_frame(img, grid, glyphs, acfg, black_thr).tobytes()
 
+        source = chain([first], frames)
+        if cap is not None:
+            source = islice(source, cap)                          # остальное не обрабатывается
         with _Encoder(info, grid.out_w, grid.out_h, tmp, keep_audio, acfg) as enc:
-            for data in _ordered_map(work, chain([first], frames), _worker_count(acfg)):
+            for data in _ordered_map(work, source, _worker_count(acfg)):
                 enc.write(data)
                 progress.tick()
             log("      завершение кодирования...")
             enc.finish()
-        _check_count(info, progress.done, log)
+        if cap is None:
+            _check_count(info, progress.done, log)
 
 
 def _video_to_gif(info: VideoInfo, cfg: EngineConfig, tmp: Path, log: Log) -> None:
@@ -963,26 +975,34 @@ def _video_to_gif(info: VideoInfo, cfg: EngineConfig, tmp: Path, log: Log) -> No
 
 def convert_video(info: VideoInfo, cfg: EngineConfig | None = None, to_gif: bool = False,
                   keep_audio: bool = True, log: Log = print,
-                  confirm: Callable[[GifPlan], bool] | None = None) -> Path:
-    """MP4 -> MP4 или GIF. GIF: всегда стандартный режим, длительность не больше cfg.gif_max_seconds.
+                  confirm: Callable[[GifPlan], bool] | None = None, animation: bool = False) -> Path:
+    """MP4 -> MP4, GIF или MP4-анимация.
 
-    confirm(plan) (только для GIF) вызывается до начала обработки и только если видео заметно длиннее
-    лимита; False отменяет конвертацию (ConversionCancelled, файлы не создаются).
+    to_gif=True: настоящий GIF. animation=True (режим GIF-анимации): MP4 H.264 без звука, имя
+    "<имя>_ascii_anim.mp4". Оба режима - всегда стандартная детализация и длительность не больше
+    cfg.gif_max_seconds; keep_audio в них игнорируется.
+
+    confirm(plan) вызывается до начала обработки и только если видео заметно длиннее лимита;
+    False отменяет конвертацию (ConversionCancelled, файлы не создаются).
     """
     cfg = cfg or EngineConfig()
-    if to_gif:
-        cfg = config_for_mode(STANDARD, cfg)                       # GIF не использует детализированный режим
+    if animation and to_gif:
+        raise ValueError("animation и to_gif нельзя использовать вместе.")
+    if to_gif or animation:
+        cfg = config_for_mode(STANDARD, cfg)                       # анимация не использует детализированный режим
         plan = _gif_plan(info.duration, cfg)
         if plan.truncated and confirm is not None and not confirm(plan):
             raise ConversionCancelled("Конвертация отменена.")
     t0 = time.perf_counter()
-    out, tmp = _paths(cfg, info.path, ".gif" if to_gif else ".mp4")
+    out, tmp = _paths(cfg, info.path, ".gif" if to_gif else ".mp4", "_anim" if animation else "")
     try:
         if not to_gif and not _has_encoder(info.ffmpeg, "libx264"):
             raise MediaError("В установленной сборке FFmpeg нет кодировщика libx264 (H.264). "
                              "Установите полную сборку FFmpeg.\n" + FFMPEG_DOWNLOAD_HINT)
         if to_gif:
             _video_to_gif(info, cfg, tmp, log)
+        elif animation:
+            _video_to_mp4(info, cfg, tmp, False, log, cfg.gif_max_seconds)     # без звука
         else:
             _video_to_mp4(info, cfg, tmp, keep_audio, log)
         os.replace(tmp, out)

@@ -1,7 +1,6 @@
 """Точка входа: python main.py [путь_к_файлу]
 
-
-Фотография (PNG/JPG и т.п.) -> PNG. Анимированный GIF -> GIF. Видео MP4 -> MP4 или GIF.
+Фотография (PNG/JPG и т.п.) -> PNG. Анимированный GIF -> GIF. Видео MP4 -> MP4 или GIF-анимация.
 """
 from __future__ import annotations
 
@@ -60,9 +59,10 @@ def process_video(path: Path) -> None:
     elif info.vfr:
         print("      Переменная частота кадров: будет приведена к постоянной средней, "
               "длительность и скорость сохранятся.")
-    to_gif = ask_choice("Формат результата:", ["MP4", "GIF (без звука, до 5 секунд, стандартный режим)"]) == 2
-    if to_gif:
-        convert_video(info, EngineConfig(), to_gif=True, confirm=confirm_truncation)
+    animation = ask_choice("Формат результата:",
+                           ["MP4", "GIF-анимация (MP4 H.264 без звука, до 5 секунд, стандартный режим)"]) == 2
+    if animation:
+        convert_video(info, EngineConfig(), animation=True, confirm=confirm_truncation)
         return
     cfg = ask_mode()
     keep_audio = True
