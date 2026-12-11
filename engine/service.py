@@ -23,17 +23,38 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
+from PIL import Image, UnidentifiedImageError
+
 from .config import DETAILED, STANDARD, EngineConfig, config_for_mode
 from .glyphs import FontError
-from .media import (GIF_WARN_TOLERANCE, ConversionCancelled, GifPlan, MediaError, convert_gif_to_mp4,
-                    convert_video, is_animated_gif, probe_video)
+from .media import (GIF_DEFAULT_DELAY_MS, GIF_MIN_DELAY_MS, ConversionCancelled, GifPlan, MediaError,
+                    convert_gif_to_mp4, convert_video, is_animated_gif, probe_video)
 from .pipeline import run
 
 PHOTO_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 GIF_SUFFIX = ".gif"
 VIDEO_SUFFIX = ".mp4"
 MODES = (STANDARD, DETAILED)
-MAX_VIDEO_SECONDS = 30.0      # максимальная длительность входного MP4
+MAX_VIDEO_SECONDS = 30.0      # максимальная длительность входного MP4 (строго)
+
+
+def _gif_seconds(path: Path) -> float:
+    """Длительность GIF по тем же правилам задержек кадров, что и в движке."""
+    total_ms = 0
+    with Image.open(path) as im:
+        for i in range(getattr(im, "n_frames", 1)):
+            im.seek(i)
+            delay = int(im.info.get("duration", 0) or 0)
+            total_ms += delay if delay >= GIF_MIN_DELAY_MS else GIF_DEFAULT_DELAY_MS
+    return total_ms / 1000
+
+
+def _valid_job_id(job_id: str) -> bool:
+    """Только одно имя каталога: без разделителей пути, '..' и абсолютных путей."""
+    if not job_id or job_id in (".", "..") or "/" in job_id or "\\" in job_id:
+        return False
+    candidate = Path(job_id)
+    return not candidate.is_absolute() and not candidate.drive
 
 
 class InputKind(str, Enum):
@@ -53,8 +74,8 @@ class ConversionError(Exception):
 
     code     - машинно-читаемый код (см. ниже), str(err) - сообщение для пользователя,
     details  - словарь с подробностями (например, длительность и лимит).
-    Коды: file_not_found, unsupported_format, invalid_mode, mode_not_supported, video_too_long,
-    truncation_required, font_error, media_error, out_of_memory, io_error, internal_error.
+    Коды: invalid_job_id, file_not_found, unsupported_format, invalid_mode, video_too_long,
+    truncation_required, invalid_image, font_error, media_error, out_of_memory, io_error, internal_error.
     """
 
     def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
@@ -89,12 +110,12 @@ class ConversionService:
                 allow_truncation: bool = False, job_id: str | None = None) -> ConversionResult:
         """Конвертирует файл.
 
-        mode              - "standard" или "detailed" (для анимированного GIF допустим только standard).
+        mode              - "standard" или "detailed" (анимированный GIF всегда обрабатывается в standard).
         keep_audio        - только для MP4: сохранить (True) или удалить (False) звук.
         allow_truncation  - только для анимированного GIF длиннее лимита: True разрешает обработать
                             первые gif_max_seconds секунд; иначе ConversionError("truncation_required").
-        job_id            - необязательный идентификатор задачи (по умолчанию случайный uuid4);
-                            директория задачи должна быть новой.
+        job_id            - необязательный идентификатор задачи: одно имя каталога без '/', '\\', '..'
+                            и без абсолютных путей (по умолчанию случайный uuid4); каталог должен быть новым.
         """
         path = Path(input_path)
         if mode not in MODES:
@@ -113,20 +134,28 @@ class ConversionService:
             raise ConversionError("unsupported_format", f"Неподдерживаемый формат файла: {suffix or '(без расширения)'}. "
                                   "Допустимо: JPG, JPEG, PNG, WEBP, GIF, MP4.", {"suffix": suffix})
         if kind is InputKind.ANIMATED_GIF and mode != STANDARD:
-            raise ConversionError("mode_not_supported", "Анимированный GIF обрабатывается только в стандартном режиме.",
-                                  {"mode": mode})
+            mode = STANDARD                                  # анимация GIF всегда в стандартном режиме
 
         job_id = job_id or uuid.uuid4().hex
-        job_dir = self._root / job_id
-        job_dir.parent.mkdir(parents=True, exist_ok=True)
+        if not _valid_job_id(job_id):
+            raise ConversionError("invalid_job_id",
+                                  f"Недопустимый идентификатор задачи: {job_id!r}. Разрешено только имя каталога "
+                                  "без '/', '\\', '..' и абсолютных путей.", {"job_id": job_id})
+        root = self._root
+        job_dir = root / job_id
         try:
+            job_dir.parent.mkdir(parents=True, exist_ok=True)
+            if job_dir.resolve().parent != root.resolve():   # страховка: каталог только внутри корня задач
+                raise ConversionError("invalid_job_id", f"Каталог задачи вне корня: {job_id!r}", {"job_id": job_id})
             job_dir.mkdir()                                   # без exist_ok: чужие результаты не перезаписываются
         except FileExistsError:
             raise ConversionError("io_error", f"Директория задачи уже существует: {job_dir}", {"job_id": job_id})
+        except ConversionError:
+            raise
         except OSError as exc:
             raise ConversionError("io_error", f"Не удалось создать директорию задачи: {exc}") from exc
 
-        cfg = config_for_mode(mode, replace(self._base, output_dir=job_dir))
+        cfg = config_for_mode(mode, replace(self._base, output_dir=job_dir, write_glyph_stats=False))
         t0 = time.perf_counter()
         try:
             if kind in (InputKind.PHOTO, InputKind.STATIC_GIF):
@@ -156,6 +185,7 @@ class ConversionService:
         return res.output_path, ResultType.PNG, meta
 
     def _animated_gif(self, path: Path, cfg: EngineConfig, allow_truncation: bool) -> tuple[Path, ResultType, dict]:
+        seconds = _gif_seconds(path)
         plans: list[GifPlan] = []
 
         def confirm(plan: GifPlan) -> bool:                   # вызывается движком до начала обработки
@@ -172,13 +202,13 @@ class ConversionService:
                 "Для обработки первой части повторите вызов с allow_truncation=True.",
                 {"source_seconds": plan.source_seconds, "limit_seconds": plan.limit_seconds})
         plan = plans[0] if plans else None
-        meta = {"source_seconds": plan.source_seconds if plan else None,
+        meta = {"source_seconds": seconds,
                 "truncated": plan is not None, "max_seconds": cfg.gif_max_seconds, "audio": False}
         return out, ResultType.MP4, meta
 
     def _video(self, path: Path, cfg: EngineConfig, keep_audio: bool) -> tuple[Path, ResultType, dict]:
         info = probe_video(path)
-        if info.duration > MAX_VIDEO_SECONDS + GIF_WARN_TOLERANCE:      # допуск как у движка: 30 с при 29.97 fps
+        if info.duration > MAX_VIDEO_SECONDS:                # строгий лимит, без допуска
             raise ConversionError("video_too_long",
                                   f"Видео длится {info.duration:.1f} с, максимум {MAX_VIDEO_SECONDS:g} с.",
                                   {"duration_seconds": info.duration, "max_seconds": MAX_VIDEO_SECONDS})
@@ -196,6 +226,8 @@ class ConversionService:
             return ConversionError("font_error", str(exc))
         if isinstance(exc, MediaError):
             return ConversionError("media_error", str(exc))
+        if isinstance(exc, UnidentifiedImageError):
+            return ConversionError("invalid_image", f"Файл повреждён или не является изображением: {exc}")
         if isinstance(exc, FileNotFoundError):
             return ConversionError("file_not_found", str(exc))
         if isinstance(exc, MemoryError):

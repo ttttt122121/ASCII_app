@@ -16,14 +16,14 @@ def load_image(path: Path) -> Image.Image:
     Прозрачность заменяется чёрным фоном. Встроенные цветовые профили не
     учитываются: изображение считается sRGB.
     """
-    img = Image.open(path)
-    img.load()
-    img = ImageOps.exif_transpose(img)
-    if "A" in img.getbands():
-        rgba = img.convert("RGBA")
-        bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
-        img = Image.alpha_composite(bg, rgba)
-    return img.convert("RGB")
+    with Image.open(path) as im:
+        im.load()
+        img = ImageOps.exif_transpose(im)
+        if "A" in img.getbands():
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+            img = Image.alpha_composite(bg, rgba)
+        return img.convert("RGB")
 
 
 @dataclass
