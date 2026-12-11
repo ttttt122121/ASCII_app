@@ -112,7 +112,7 @@ class EngineConfig:
     anim_gif_min_pixels: int = 250_000         # ниже этого размер кадра GIF не уменьшается
     anim_gif_memory_budget: int = 900_000_000  # байт: все кадры GIF Pillow держит в памяти до записи
     gif_max_fps: float = 20.0                  # частота GIF при конвертации из видео
-    gif_max_seconds: float = 5.0               # максимальная длительность выходного GIF (GIF -> GIF и MP4 -> GIF)
+    gif_max_seconds: float = 5.0               # максимальная длительность выходного GIF (GIF -> MP4 и MP4 -> GIF)
     mp4_crf: int = 18
     mp4_preset: str = "medium"
     workers: int = 0                           # потоков обработки кадров: 0 = авто (до 4)

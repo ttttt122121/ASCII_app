@@ -20,7 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageFont
 
 import engine.glyphs as glyphs_mod
 from engine import media
@@ -295,49 +295,6 @@ class MediaIntegrationTests(unittest.TestCase):
                     media.probe_video(self.cfr)
         self.assertIn("ffmpeg.org", str(ctx.exception))
         self.assertIn("PATH", str(ctx.exception))
-
-    # -- GIF
-    def make_gif(self):
-        frames = []
-        for i in range(5):
-            im = Image.new("RGBA", (120, 90), (0, 0, 0, 0))             # прозрачный фон
-            d = ImageDraw.Draw(im)
-            d.ellipse((10 + i * 15, 20, 50 + i * 15, 60), fill=(255, 100 + i * 30, 40, 255))
-            frames.append(im)
-        path = self.src / "анимация.gif"
-        frames[0].save(path, save_all=True, append_images=frames[1:], duration=[100, 200, 50, 300, 100],
-                       loop=3, disposal=2, transparency=0)
-        return path
-
-    def test_gif_durations_loop_and_transparency(self):
-        out = media.convert_gif(self.make_gif(), self.cfg, log=lambda m: None)
-        with Image.open(out) as im:
-            self.assertEqual(im.n_frames, 5)
-            self.assertEqual(im.info.get("loop"), 3)
-            durations = []
-            for i in range(im.n_frames):
-                im.seek(i)
-                durations.append(im.info["duration"])
-            im.seek(0)
-            corner = im.convert("RGB").getpixel((0, 0))
-        self.assertEqual(durations, [100, 200, 50, 300, 100])
-        self.assertEqual(corner, (0, 0, 0))   # прозрачность -> чистый чёрный
-
-    def test_gif_analyzes_first_frame_only(self):
-        from engine import pipeline
-        real = pipeline.analyze
-        with mock.patch.object(pipeline, "analyze", side_effect=real) as spy:
-            media.convert_gif(self.make_gif(), self.cfg, log=lambda m: None)
-        self.assertEqual(spy.call_count, 1)
-
-    def test_gif_is_deterministic_across_worker_counts(self):
-        gif = self.make_gif()
-        results = []
-        for workers in (1, 3):
-            cfg = EngineConfig(font_path=FONT, output_dir=self.tmp / f"w{workers}", anim_gif_max_pixels=300_000,
-                               workers=workers)
-            results.append(media.convert_gif(gif, cfg, log=lambda m: None).read_bytes())
-        self.assertEqual(results[0], results[1])
 
 
 if __name__ == "__main__":

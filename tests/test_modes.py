@@ -276,9 +276,6 @@ class ModesIntegrationTests(unittest.TestCase):
         cls.src.mkdir()
         cls.photo = cls.src / "фото.png"
         textured(480, 320, 1).save(cls.photo)
-        cls.gif = cls.src / "анимация.gif"
-        frames = [textured(400, 300, 10 + i, shift=i * 7) for i in range(6)]
-        frames[0].save(cls.gif, save_all=True, append_images=frames[1:], duration=[100, 200, 50, 300, 100, 70], loop=2)
         v = "testsrc2=size=320x180:rate=5:duration=2"
         cls.video = cls.src / "видео звук.mp4"
         ff("-f", "lavfi", "-i", v, "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
@@ -328,49 +325,6 @@ class ModesIntegrationTests(unittest.TestCase):
             for f in ImageSequence.Iterator(im):
                 durations.append(f.info["duration"])
             return im.n_frames, durations, im.info.get("loop"), im.size
-
-    def test_gif_always_standard_mode_even_with_detailed_config(self):
-        grids = {}
-        for mode in (STANDARD, DETAILED):
-            log = []
-            out = media.convert_gif(self.gif, make_cfg(mode, self.out("гиф-" + mode)), log=log.append)
-            n, durations, loop, _ = self.gif_info(out)
-            self.assertEqual((n, durations, loop), (6, [100, 200, 50, 300, 100, 70], 2), mode)
-            self.assertEqual(out.name, "анимация_ascii.gif", mode)          # без суффикса _detailed
-            grids[mode] = grid_from_log(log)
-        self.assertEqual(grids[STANDARD][0], 100)                           # 400 // 4
-        self.assertEqual(grids[DETAILED], grids[STANDARD])                  # детализированный не применяется
-
-    def test_gif_detailed_is_deterministic_and_decodable_by_ffmpeg(self):
-        paths = [media.convert_gif(self.gif, make_cfg(DETAILED, self.out(f"гиф-дет-{i}")), log=lambda m: None)
-                 for i in range(2)]
-        self.assertEqual(paths[0].read_bytes(), paths[1].read_bytes())
-        r = subprocess.run([FFMPEG, "-v", "error", "-i", str(paths[0]), "-f", "null", "-"], capture_output=True)
-        self.assertEqual(r.stderr, b"")
-        self.assertEqual(r.returncode, 0)
-
-    def test_gif_standard_is_deterministic(self):
-        paths = [media.convert_gif(self.gif, make_cfg(STANDARD, self.out(f"гиф-ст-{i}")), log=lambda m: None)
-                 for i in range(2)]
-        self.assertEqual(paths[0].read_bytes(), paths[1].read_bytes())
-
-    def test_gif_error_removes_temp_files_in_both_modes(self):
-        real = media.render_frame
-        for mode in (STANDARD, DETAILED):
-            out = self.out("гиф-ошибка-" + mode)
-            counter, lock = [0], threading.Lock()
-
-            def flaky(*a, **k):
-                with lock:
-                    counter[0] += 1
-                    if counter[0] == 3:
-                        raise RuntimeError("сбой кадра")
-                return real(*a, **k)
-
-            with mock.patch.object(media, "render_frame", flaky):
-                with self.assertRaises(RuntimeError):
-                    media.convert_gif(self.gif, make_cfg(mode, out), log=lambda m: None)
-            self.assertEqual(list(out.iterdir()), [], mode)
 
     # -- MP4
     def test_mp4_both_modes_keep_fps_duration_audio(self):
@@ -444,7 +398,7 @@ class ModesIntegrationTests(unittest.TestCase):
 
 @unittest.skipUnless(CAN_RUN, "нужны ffmpeg, ffprobe и шрифт")
 class GifDurationLimitTests(unittest.TestCase):
-    """Ограничение GIF 5 секундами (GIF -> GIF и MP4 -> GIF), подтверждение и отмена."""
+    """Ограничение GIF 5 секундами (MP4 -> GIF), подтверждение и отмена."""
 
     @classmethod
     def setUpClass(cls):
@@ -460,44 +414,9 @@ class GifDurationLimitTests(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def gif(self, name, durations):
-        frames = [textured(120, 90, 50 + i, shift=i * 9) for i in range(len(durations))]
-        path = self.tmp / name
-        frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations, loop=3)
-        return path
-
     def durations(self, path):
         with Image.open(path) as im:
             return [f.info["duration"] for f in ImageSequence.Iterator(im)], im.info.get("loop")
-
-    def run_gif(self, src, out_name, confirm=None, mode=STANDARD):
-        cfg = make_cfg(mode, self.tmp / out_name)
-        return media.convert_gif(src, cfg, log=lambda m: None, confirm=confirm), cfg
-
-    def test_gif_up_to_limit_needs_no_confirmation(self):
-        for name, durs in (("короткий.gif", [1000, 2000]), ("ровно пять.gif", [2000, 3000])):
-            confirm = mock.Mock(return_value=True)
-            out, _ = self.run_gif(self.gif(name, durs), "до-лимита", confirm)
-            confirm.assert_not_called()
-            self.assertEqual(self.durations(out)[0], durs)
-
-    def test_gif_over_limit_is_confirmed_and_last_frame_trimmed(self):
-        plans = []
-        out, _ = self.run_gif(self.gif("длинный.gif", [2000, 2000, 3000, 4000]), "сверх-лимита",
-                              lambda plan: plans.append(plan) or True)
-        self.assertEqual(len(plans), 1)
-        self.assertTrue(plans[0].truncated)
-        self.assertAlmostEqual(plans[0].source_seconds, 11.0)
-        durations, loop = self.durations(out)
-        self.assertEqual(durations, [2000, 2000, 1000])         # граница 5 с внутри третьего кадра; четвёртый не обработан
-        self.assertEqual(loop, 3)
-
-    def test_gif_cancel_creates_no_files(self):
-        out_dir = self.tmp / "отмена-гиф"
-        with self.assertRaises(media.ConversionCancelled):
-            media.convert_gif(self.gif("отмена.gif", [4000, 4000]), make_cfg(STANDARD, out_dir),
-                              log=lambda m: None, confirm=lambda plan: False)
-        self.assertFalse(out_dir.exists())
 
     def test_mp4_to_gif_over_limit_exact_five_seconds_direct_decode(self):
         real_popen = subprocess.Popen
