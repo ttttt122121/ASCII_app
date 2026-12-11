@@ -462,6 +462,11 @@ def convert_gif(path: Path, cfg: EngineConfig | None = None, log: Log = print,
 
 # ----------------------------------------------------------------------------- FFmpeg
 
+# Задержка GIF 0 или 1/100 с: браузеры и просмотрщики показывают такой кадр 100 мс.
+# В MP4 берётся то же значение, иначе кадр пропал бы или анимация ускорилась.
+GIF_MIN_DELAY_MS = 20
+GIF_DEFAULT_DELAY_MS = 100
+
 
 def _missing_text(name: str) -> str:
     return (f"Не найден {name}. Он нужен для чтения и записи видео MP4 "
@@ -971,6 +976,87 @@ def _video_to_gif(info: VideoInfo, cfg: EngineConfig, tmp: Path, log: Log) -> No
         log("[2/2] Обработка кадров")
         capped = islice(chain([first], frames), total) if decode_limit is not None else chain([first], frames)
         _write_gif(capped, acfg, grid, glyphs, black_thr, tmp, duration, 0, total, log)
+
+
+def convert_gif_to_mp4(path: Path, cfg: EngineConfig | None = None, log: Log = print,
+                       confirm: Callable[[GifPlan], bool] | None = None) -> Path:
+    """GIF -> MP4-анимация: H.264 без звука, "<имя>_ascii_anim.mp4", стандартная детализация,
+    длительность не больше cfg.gif_max_seconds.
+
+    MP4 пишется с постоянной частотой: шаг - наибольший общий делитель задержек кадров, каждый кадр
+    GIF отрисовывается один раз и передаётся кодировщику столько раз, сколько шагов он длится.
+    Поэтому длительности кадров сохраняются точно.
+
+    confirm(plan) - как в convert_gif.
+    """
+    cfg = config_for_mode(STANDARD, cfg or EngineConfig())
+    path = Path(path).resolve()
+    t0 = time.perf_counter()
+    log("Обнаружен формат: анимированный GIF")
+    ffmpeg = _find_tool("ffmpeg", "FFMPEG_PATH")
+    if not _has_encoder(ffmpeg, "libx264"):
+        raise MediaError("В установленной сборке FFmpeg нет кодировщика libx264 (H.264). "
+                         "Установите полную сборку FFmpeg.\n" + FFMPEG_DOWNLOAD_HINT)
+    out = tmp = None
+    try:
+        with Image.open(path) as im:
+            n = getattr(im, "n_frames", 1)
+            if n < 2:
+                raise MediaError("Этот GIF не анимирован.")
+            durations = []
+            for i in range(n):
+                im.seek(i)
+                d = int(im.info.get("duration", 0) or 0)
+                durations.append(d if d >= GIF_MIN_DELAY_MS else GIF_DEFAULT_DELAY_MS)
+
+            plan = _gif_plan(sum(durations) / 1000, cfg)
+            if plan.truncated and confirm is not None and not confirm(plan):
+                raise ConversionCancelled("Конвертация отменена.")
+            out, tmp = _paths(cfg, path, ".mp4", "_anim")      # файлы создаются только после подтверждения
+
+            durations = _limit_durations(durations, int(round(cfg.gif_max_seconds * 1000)))
+            m = len(durations)
+            step = math.gcd(*durations)                        # мс на один кадр MP4
+            repeats = [d // step for d in durations]
+            fps = Fraction(1000, step)
+            im.seek(0)
+            first = _gif_rgb(im)
+            log(f"      кадров: {n}, размер {im.width}x{im.height}, длительность {plan.source_seconds:.2f} с")
+            if sum(durations) / 1000 < plan.source_seconds:
+                log(f"      обрабатываются первые {sum(durations) / 1000:.2f} с (лимит {cfg.gif_max_seconds:g} с): "
+                    f"{m} кадров из {n}")
+
+            log("[1/2] Планирование сетки по первому кадру")
+            acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels, log)
+
+            def frames() -> Iterator[tuple[Image.Image, int]]:
+                for i in range(m):
+                    im.seek(i)                                 # по порядку: Pillow применяет disposal
+                    yield _gif_rgb(im), repeats[i]
+
+            def work(item: tuple[Image.Image, int]) -> tuple[bytes, int]:
+                return render_frame(item[0], grid, glyphs, acfg, black_thr).tobytes(), item[1]
+
+            log(f"[2/2] Обработка кадров (MP4: {float(fps):.3f} кадров/с)")
+            progress = _Progress(m, log, "кадры")
+            info = VideoInfo(path=path, ffmpeg=ffmpeg, ffprobe="", width=im.width, height=im.height, fps=fps,
+                             frames=sum(repeats), duration=sum(durations) / 1000, has_audio=False,
+                             audio_codec=None, vfr=False, vfr_uncertain=False, video_start=0.0, audio_start=0.0)
+            with _Encoder(info, grid.out_w, grid.out_h, tmp, False, acfg) as enc:
+                for data, count in _ordered_map(work, frames(), _worker_count(acfg)):
+                    for _ in range(count):
+                        enc.write(data)
+                    progress.tick()
+                log("      завершение кодирования...")
+                enc.finish()
+        os.replace(tmp, out)
+    except BaseException:
+        if tmp is not None:
+            _remove(tmp)
+        raise
+    log(f"Готово за {time.perf_counter() - t0:.1f} с.")
+    log(f"Результат: {out}")
+    return out
 
 
 def convert_video(info: VideoInfo, cfg: EngineConfig | None = None, to_gif: bool = False,

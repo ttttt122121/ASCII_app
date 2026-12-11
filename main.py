@@ -1,6 +1,6 @@
 """Точка входа: python main.py [путь_к_файлу]
 
-Фотография (PNG/JPG и т.п.) -> PNG. Анимированный GIF -> GIF. Видео MP4 -> MP4 или GIF-анимация.
+Фотография (PNG/JPG и т.п.) -> PNG. Анимированный GIF -> GIF или GIF-анимация. Видео MP4 -> MP4 или GIF-анимация.
 """
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from pathlib import Path
 
 from engine.config import DETAILED, STANDARD, EngineConfig, config_for_mode
 from engine.glyphs import FontError
-from engine.media import (ConversionCancelled, GifPlan, MediaError, convert_gif, convert_video,
-                          is_animated_gif, probe_video)
+from engine.media import (ConversionCancelled, GifPlan, MediaError, convert_gif, convert_gif_to_mp4,
+                          convert_video, is_animated_gif, probe_video)
 from engine.pipeline import run
 
 
@@ -71,6 +71,13 @@ def process_video(path: Path) -> None:
     convert_video(info, cfg, to_gif=False, keep_audio=keep_audio)
 
 
+def process_gif(path: Path) -> None:
+    animation = ask_choice("Формат результата:",
+                           ["GIF", "GIF-анимация (MP4 H.264 без звука, до 5 секунд, стандартный режим)"]) == 2
+    convert = convert_gif_to_mp4 if animation else convert_gif
+    convert(path, EngineConfig(), confirm=confirm_truncation)
+
+
 def main() -> int:
     interactive = len(sys.argv) < 2
     if interactive:
@@ -85,7 +92,7 @@ def main() -> int:
             raise FileNotFoundError(f"Файл не найден: {path}")
         suffix = path.suffix.lower()
         if suffix == ".gif" and is_animated_gif(path):
-            convert_gif(path, EngineConfig(), confirm=confirm_truncation)
+            process_gif(path)
         elif suffix == ".mp4":
             process_video(path)
         else:
