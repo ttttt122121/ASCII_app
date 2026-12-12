@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from engine.service import ConversionService
 
 from .config import Settings
+from .routes import router
 
 logger = logging.getLogger("ascii_api")
 
@@ -27,10 +28,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Создание сервиса ничего не обрабатывает и не требует FFmpeg/шрифта: они проверяются при конвертации.
         app.state.settings = settings
         app.state.conversion_service = ConversionService(settings.output_root, log=logger.debug)
-        logger.info("API запущен, корень задач: %s", settings.output_root)
+        logger.info("API запущен, корень задач: %s, корень загрузок: %s", settings.output_root, settings.upload_root)
         yield
 
     app = FastAPI(title="ASCII_app API", version="0.1.0", lifespan=lifespan)
+    app.include_router(router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

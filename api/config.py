@@ -2,6 +2,8 @@
 
 ASCII_API_OUTPUT_ROOT  - корень выходных директорий задач (по умолчанию <проект>/output/jobs;
                          относительный путь отсчитывается от текущей директории запуска).
+ASCII_API_UPLOAD_ROOT  - корень загруженных исходных файлов (по умолчанию <проект>/output/uploads).
+                         Должен быть отдельной директорией: не совпадать с корнем задач и не лежать внутри него (и наоборот).
 ASCII_API_LOG_LEVEL    - уровень логирования: DEBUG, INFO, WARNING, ERROR (по умолчанию INFO);
                          при другом значении приложение не стартует и сообщает, какая переменная неверна.
 """
@@ -22,10 +24,21 @@ class SettingsError(ValueError):
     """Недопустимое значение переменной окружения; сообщение называет переменную и допустимые значения."""
 
 
+def _overlaps(a: Path, b: Path) -> bool:
+    a, b = a.resolve(), b.resolve()
+    return a == b or a in b.parents or b in a.parents
+
+
 @dataclass(frozen=True)
 class Settings:
     output_root: Path = PROJECT_ROOT / "output" / "jobs"
+    upload_root: Path = PROJECT_ROOT / "output" / "uploads"
     log_level: str = "INFO"
+
+    def __post_init__(self) -> None:
+        if _overlaps(self.output_root, self.upload_root):
+            raise SettingsError(f"{ENV_PREFIX}UPLOAD_ROOT и {ENV_PREFIX}OUTPUT_ROOT должны быть разными директориями "
+                                "и не вкладываться друг в друга: загрузки хранятся отдельно от результатов.")
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> "Settings":
@@ -35,8 +48,13 @@ class Settings:
         level = raw_level.upper() if raw_level else defaults.log_level
         if level not in LOG_LEVELS:
             raise SettingsError(f"{ENV_PREFIX}LOG_LEVEL: допустимо {', '.join(LOG_LEVELS)}, получено {raw_level!r}.")
-        root = env.get(f"{ENV_PREFIX}OUTPUT_ROOT", "").strip()
-        return cls(output_root=Path(root).expanduser().resolve() if root else defaults.output_root, log_level=level)
+
+        def path_setting(name: str, default: Path) -> Path:
+            raw = env.get(f"{ENV_PREFIX}{name}", "").strip()
+            return Path(raw).expanduser().resolve() if raw else default
+
+        return cls(output_root=path_setting("OUTPUT_ROOT", defaults.output_root),
+                   upload_root=path_setting("UPLOAD_ROOT", defaults.upload_root), log_level=level)
 
     @property
     def logging_level(self) -> int:
