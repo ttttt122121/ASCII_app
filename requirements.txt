@@ -1,2 +1,4 @@
 numpy>=1.24
 Pillow>=10.0
+fastapi>=0.110
+uvicorn>=0.29
