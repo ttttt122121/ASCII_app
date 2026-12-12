@@ -4,6 +4,9 @@ ASCII_API_OUTPUT_ROOT  - корень выходных директорий за
                          относительный путь отсчитывается от текущей директории запуска).
 ASCII_API_UPLOAD_ROOT  - корень загруженных исходных файлов (по умолчанию <проект>/output/uploads).
                          Должен быть отдельной директорией: не совпадать с корнем задач и не лежать внутри него (и наоборот).
+ASCII_API_DATABASE_PATH - файл SQLite с задачами (по умолчанию <проект>/output/ascii_app.sqlite3);
+                         родительская директория создаётся при запуске, относительный путь отсчитывается
+                         от текущей директории запуска.
 ASCII_API_LOG_LEVEL    - уровень логирования: DEBUG, INFO, WARNING, ERROR (по умолчанию INFO);
                          при другом значении приложение не стартует и сообщает, какая переменная неверна.
 """
@@ -33,6 +36,7 @@ def _overlaps(a: Path, b: Path) -> bool:
 class Settings:
     output_root: Path = PROJECT_ROOT / "output" / "jobs"
     upload_root: Path = PROJECT_ROOT / "output" / "uploads"
+    database_path: Path = PROJECT_ROOT / "output" / "ascii_app.sqlite3"
     log_level: str = "INFO"
 
     def __post_init__(self) -> None:
@@ -54,7 +58,8 @@ class Settings:
             return Path(raw).expanduser().resolve() if raw else default
 
         return cls(output_root=path_setting("OUTPUT_ROOT", defaults.output_root),
-                   upload_root=path_setting("UPLOAD_ROOT", defaults.upload_root), log_level=level)
+                   upload_root=path_setting("UPLOAD_ROOT", defaults.upload_root),
+                   database_path=path_setting("DATABASE_PATH", defaults.database_path), log_level=level)
 
     @property
     def logging_level(self) -> int:

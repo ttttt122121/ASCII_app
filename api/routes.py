@@ -1,4 +1,4 @@
-"""HTTP-маршруты загрузки файлов. Конвертацию загрузка не запускает."""
+"""HTTP-маршруты загрузки файлов и задач конвертации. Ни загрузка, ни создание задачи конвертацию не запускают."""
 from __future__ import annotations
 
 import asyncio
@@ -8,10 +8,13 @@ from typing import Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.requests import ClientDisconnect
 
+from engine.config import STANDARD
+
 from . import uploads
+from .jobs import JOB_STATUSES, Job
 from .uploads import UploadError
 
 logger = logging.getLogger("ascii_api")
@@ -100,3 +103,98 @@ async def create_upload(request: Request):
         size_bytes=received.size, width=info.width, height=info.height, duration_seconds=info.duration_seconds,
         frame_count=info.frame_count, has_audio=info.has_audio, requires_confirmation=info.requires_confirmation,
         max_processing_seconds=uploads.LIMITS.animation_seconds if animation else None)
+
+
+# ----------------------------------------------------------------------------- задачи
+
+
+class JobCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    upload_id: str = Field(pattern=uploads.UPLOAD_ID_RE.pattern)
+    mode: Literal["standard", "detailed"] = "standard"
+    keep_audio: StrictBool = True              # учитывается только для MP4
+    confirm_truncate: StrictBool = False       # учитывается только для GIF длиннее лимита
+
+
+class JobResponse(BaseModel):
+    job_id: str
+    upload_id: str
+    status: Literal[JOB_STATUSES]              # type: ignore[valid-type]
+    file_type: Literal["image", "animation", "video"]
+    format: Literal["jpeg", "png", "webp", "gif", "mp4"]
+    mode: Literal["standard", "detailed"]      # фактически применяемый режим
+    keep_audio: bool | None                    # None: файл не MP4
+    confirm_truncate: bool                     # True: обрезка GIF подтверждена и действительно нужна
+    created_at: str
+    updated_at: str
+    result_path: str | None
+    error_code: str | None
+
+
+def _job_response(job: Job) -> JobResponse:
+    return JobResponse(**vars(job))
+
+
+@router.post(
+    "/jobs", response_model=JobResponse, status_code=201,
+    responses={404: {"model": ErrorResponse, "description": "Загрузка с таким upload_id не найдена"},
+               422: {"model": ErrorResponse, "description": "Некорректные параметры, файл не прошёл проверку "
+                                                            "или GIF длиннее лимита без confirm_truncate"},
+               500: {"model": ErrorResponse, "description": "Внутренняя ошибка"}},
+)
+async def create_job(body: JobCreateRequest, request: Request):
+    """Создаёт задачу конвертации для ранее загруженного файла со статусом `queued`.
+
+    Конвертация не запускается. Файл повторно проверяется теми же правилами, что и при загрузке.
+    Анимированный GIF всегда обрабатывается в режиме `standard` (как в движке), `keep_audio` хранится только для MP4.
+    """
+    state = request.app.state
+    found = await asyncio.to_thread(uploads.find_upload, state.settings.upload_root, body.upload_id)
+    if found is None:
+        return _error(404, "upload_not_found", "Загрузка не найдена.", {"upload_id": body.upload_id})
+    path, expected = found
+    try:
+        info = await asyncio.to_thread(uploads.inspect_file, path, expected)
+    except UploadError as err:
+        logger.info("Загруженный файл не прошёл проверку при создании задачи: %s", err.code)
+        return _error(err.status if err.status >= 500 else 422, err.code, str(err), err.details)
+    except OSError:
+        logger.exception("Ошибка чтения загрузки")
+        return _error(500, "storage_error", "Не удалось прочитать загруженный файл. Попробуйте позже.")
+
+    if info.requires_confirmation and not body.confirm_truncate:
+        limit = uploads.LIMITS.animation_seconds
+        return _error(422, "truncation_required",
+                      f"GIF длится {info.duration_seconds:.1f} с, максимум {limit:g} с. "
+                      "Для обработки первой части передайте confirm_truncate=true.",
+                      {"source_seconds": info.duration_seconds, "limit_seconds": limit})
+
+    try:
+        job = await asyncio.to_thread(
+            state.job_store.create, upload_id=body.upload_id, file_type=info.file_type, format=info.format,
+            mode=STANDARD if info.file_type == "animation" else body.mode,
+            keep_audio=body.keep_audio if info.file_type == "video" else None,
+            confirm_truncate=info.requires_confirmation)
+    except Exception:
+        logger.exception("Не удалось сохранить задачу")
+        return _error(500, "storage_error", "Не удалось сохранить задачу. Попробуйте позже.")
+    logger.info("Создана задача %s (%s, %s)", job.job_id, job.file_type, job.mode)
+    return _job_response(job)
+
+
+@router.get(
+    "/jobs/{job_id}", response_model=JobResponse,
+    responses={404: {"model": ErrorResponse, "description": "Задача не найдена"},
+               500: {"model": ErrorResponse, "description": "Внутренняя ошибка"}},
+)
+async def get_job(job_id: str, request: Request):
+    """Возвращает сохранённую информацию о задаче."""
+    try:
+        job = await asyncio.to_thread(request.app.state.job_store.get, job_id)
+    except Exception:
+        logger.exception("Не удалось прочитать задачу")
+        return _error(500, "storage_error", "Не удалось прочитать задачу. Попробуйте позже.")
+    if job is None:
+        return _error(404, "job_not_found", "Задача не найдена.", {"job_id": job_id})
+    return _job_response(job)

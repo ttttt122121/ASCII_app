@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import struct
 import uuid
 from dataclasses import dataclass
@@ -33,6 +34,8 @@ FLUSH_BYTES = 1 * MiB       # на диск пишем крупными блок
 MAX_FILENAME_CHARS = 255
 
 EXTENSIONS = {"jpeg": "jpg", "png": "png", "webp": "webp", "gif": "gif", "mp4": "mp4"}
+FORMATS_BY_EXTENSION = {ext: fmt for fmt, ext in EXTENSIONS.items()}
+UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")          # uuid4().hex, как его выдаёт POST /uploads
 # Pillow называет JPEG с блоком MP-формата "MPO" (так бывает у части телефонов): для нас это обычный JPEG.
 PILLOW_FORMATS = {"JPEG": "jpeg", "MPO": "jpeg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}
 # Бренды ISO-контейнера (ftyp), которые не являются MP4: фото HEIC/AVIF и QuickTime MOV.
@@ -357,3 +360,15 @@ def commit(tmp: Path, dest_dir: Path, upload_id: str, extension: str) -> Path:
     final = dest_dir / f"{upload_id}.{extension}"
     os.replace(tmp, final)
     return final
+
+
+def find_upload(upload_root: Path, upload_id: str) -> tuple[Path, str] | None:
+    """Ищет сохранённую загрузку: (путь к файлу, формат по расширению, выбранному сервером) или None.
+    upload_id проверяется по шаблону uuid4().hex, поэтому в путь не попадут разделители и '..'."""
+    if not UPLOAD_ID_RE.fullmatch(upload_id):
+        return None
+    for ext, fmt in FORMATS_BY_EXTENSION.items():
+        path = upload_root / f"{upload_id}.{ext}"
+        if path.is_file():
+            return path, fmt
+    return None
