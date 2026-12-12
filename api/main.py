@@ -1,6 +1,7 @@
 """FastAPI-приложение. Запуск: uvicorn api.main:app"""
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -13,6 +14,7 @@ from engine.service import ConversionService
 from .config import Settings
 from .jobs import JobStore
 from .routes import router
+from .worker import Worker
 
 logger = logging.getLogger("ascii_api")
 
@@ -22,7 +24,8 @@ def get_conversion_service(request: Request) -> ConversionService:
     return request.app.state.conversion_service
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, run_worker: bool = True) -> FastAPI:
+    """run_worker=False создаёт приложение без фонового Worker (задачи остаются в queued); нужен только тестам."""
     settings = settings or Settings.from_env()
 
     @asynccontextmanager
@@ -33,9 +36,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.conversion_service = ConversionService(settings.output_root, log=logger.debug)
         app.state.job_store = JobStore(settings.database_path)
         app.state.job_store.init()
+        worker = Worker(app.state.job_store, app.state.conversion_service, settings.upload_root)
+        app.state.worker = worker
+        if run_worker:
+            worker.start()                  # сначала running от прошлого процесса -> failed, затем поток обработки
         logger.info("API запущен, корень задач: %s, корень загрузок: %s, база: %s",
                     settings.output_root, settings.upload_root, settings.database_path)
-        yield
+        try:
+            yield
+        finally:
+            # Новые задачи не берутся, текущая доводится до конца; join вне event loop, чтобы не блокировать его.
+            await asyncio.to_thread(worker.stop)
 
     app = FastAPI(title="ASCII_app API", version="0.1.0", lifespan=lifespan)
     app.include_router(router)

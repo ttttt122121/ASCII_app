@@ -1,20 +1,25 @@
 """Хранилище задач конвертации в SQLite (стандартный sqlite3, без ORM).
 
 Хранит только записи о задачах: конвертацию не запускает. Соединение открывается на каждую операцию
-и сразу закрывается, поэтому хранилище безопасно вызывать из потоков (asyncio.to_thread), а записи
-переживают перезапуск Backend.
+и сразу закрывается, поэтому хранилище безопасно вызывать из потоков (asyncio.to_thread и Worker), а записи
+переживают перезапуск Backend. Смену статусов queued -> running -> completed | failed выполняют методы
+claim_next / complete / fail; каждый из них - одна короткая транзакция SQLite.
 """
 from __future__ import annotations
 
 import sqlite3
 import uuid
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 STATUS_QUEUED = "queued"
-JOB_STATUSES = (STATUS_QUEUED, "running", "completed", "failed", "cancelled")   # на этом этапе создаётся только queued
+STATUS_RUNNING = "running"
+STATUS_COMPLETED = "completed"
+STATUS_FAILED = "failed"
+JOB_STATUSES = (STATUS_QUEUED, STATUS_RUNNING, STATUS_COMPLETED, STATUS_FAILED, "cancelled")   # cancelled пока не выставляется
+ERROR_WORKER_INTERRUPTED = "worker_interrupted"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -95,3 +100,51 @@ class JobStore:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         return _job(row) if row else None
+
+    def claim_next(self) -> Job | None:
+        """Атомарно забирает самую раннюю задачу queued и переводит её в running; None, если очереди нет.
+
+        BEGIN IMMEDIATE берёт блокировку записи до чтения, поэтому две конкурирующие попытки (даже из разных
+        соединений) не получат одну и ту же задачу; условие status = 'queued' в UPDATE - дополнительная страховка.
+        """
+        conn = sqlite3.connect(self._path, timeout=10.0, isolation_level=None)      # транзакциями управляем сами
+        conn.row_factory = sqlite3.Row
+        with closing(conn):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT * FROM jobs WHERE status = ? ORDER BY created_at, rowid LIMIT 1",
+                                   (STATUS_QUEUED,)).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+                now = _now()
+                claimed = conn.execute("UPDATE jobs SET status = ?, updated_at = ? WHERE job_id = ? AND status = ?",
+                                       (STATUS_RUNNING, now, row["job_id"], STATUS_QUEUED)).rowcount
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return replace(_job(row), status=STATUS_RUNNING, updated_at=now) if claimed else None
+
+    def complete(self, job_id: str, result_path: str) -> bool:
+        """running -> completed с путём результата. False, если задача уже не в статусе running."""
+        return self._finish(job_id, STATUS_COMPLETED, result_path, None)
+
+    def fail(self, job_id: str, error_code: str) -> bool:
+        """running -> failed с машинным кодом ошибки (без текста исключений). False, если задача не running."""
+        return self._finish(job_id, STATUS_FAILED, None, error_code)
+
+    def _finish(self, job_id: str, status: str, result_path: str | None, error_code: str | None) -> bool:
+        with closing(self._connect()) as conn, conn:
+            return conn.execute(
+                "UPDATE jobs SET status = ?, result_path = ?, error_code = ?, updated_at = ? "
+                "WHERE job_id = ? AND status = ?",
+                (status, result_path, error_code, _now(), job_id, STATUS_RUNNING)).rowcount > 0
+
+    def fail_interrupted(self) -> int:
+        """Все running (остались от прошлого процесса) -> failed с кодом worker_interrupted; возвращает их число.
+        Вызывать только при старте, пока Worker ещё не запущен. Автоматического перезапуска нет."""
+        with closing(self._connect()) as conn, conn:
+            return conn.execute("UPDATE jobs SET status = ?, error_code = ?, updated_at = ? WHERE status = ?",
+                                (STATUS_FAILED, ERROR_WORKER_INTERRUPTED, _now(), STATUS_RUNNING)).rowcount
