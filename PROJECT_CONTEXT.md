@@ -8,7 +8,7 @@
 
 Конечная цель проекта — стать основой Telegram-бота, который будет принимать фотографии и видео и возвращать их в цветном ASCII-формате. Telegram-бот пока не реализован. Telegram Mini App — только возможное дальнейшее развитие, не реализованная и не обязательная функция.
 
-FastAPI-бэкенд принимает исходные файлы через `POST /uploads`: потоковая загрузка с лимитами, проверка реального содержимого и сохранение под сгенерированным именем. Также есть `GET /health`, настройки из переменных окружения и доступ к `ConversionService` через dependency. Эндпоинтов конвертации, авторизации Telegram и job-модели пока нет.
+FastAPI-бэкенд принимает исходные файлы через `POST /uploads`, создаёт задачи конвертации через `POST /jobs` и отдаёт информацию о задаче через `GET /jobs/{job_id}`. Задачи хранятся в SQLite и переживают перезапуск; создаётся только статус `queued`. Также есть `GET /health`, настройки из переменных окружения и доступ к `ConversionService` через dependency. Worker'а, автоматической конвертации через Jobs API, авторизации Telegram и CORS пока нет.
 
 Локальный движок сейчас поддерживает:
 
@@ -26,10 +26,11 @@ FastAPI-бэкенд принимает исходные файлы через `
 | Файл | Назначение |
 |---|---|
 | `main.py` | CLI: выбор файла, формата результата (анимированный GIF автоматически в MP4, для MP4 — MP4 или GIF), режима детализации, звука; подтверждение обрезки; коды ошибок. |
-| `api/main.py` | FastAPI-приложение: `create_app()`, `GET /health`, подключение роутера загрузки, dependency `get_conversion_service`, создание `ConversionService` в lifespan. |
-| `api/config.py` | `Settings` из переменных `ASCII_API_*`: корень задач, корень загрузок и уровень логирования; `SettingsError` для неверных значений и пересекающихся директорий. |
-| `api/routes.py` | `POST /uploads`: приём multipart-поля `file`, ответ с метаданными загрузки, единый формат ошибок. |
-| `api/uploads.py` | Потоковый разбор multipart, лимиты размера, определение формата по сигнатуре, проверка содержимого (Pillow/FFprobe) и сохранение файла. |
+| `api/main.py` | FastAPI-приложение: `create_app()`, `GET /health`, подключение роутера, обработчик ошибок валидации тела в общем формате, dependency `get_conversion_service`, создание `ConversionService` и `JobStore` в lifespan. |
+| `api/config.py` | `Settings` из переменных `ASCII_API_*`: корень задач, корень загрузок, файл SQLite и уровень логирования; `SettingsError` для неверных значений и пересекающихся директорий. |
+| `api/routes.py` | `POST /uploads`, `POST /jobs`, `GET /jobs/{job_id}`: загрузка файла, создание задачи и чтение задачи; единый формат ошибок. |
+| `api/uploads.py` | Потоковый разбор multipart, лимиты размера, определение формата по сигнатуре, проверка содержимого (Pillow/FFprobe), сохранение файла и поиск загрузки по `upload_id`. |
+| `api/jobs.py` | SQLite-хранилище задач: схема, инициализация, создание записи `queued` и чтение задачи; соединение открывается на каждую операцию. |
 | `api/__init__.py` | Пакет Backend. |
 | `engine/config.py` | `EngineConfig`, `GridLayout`, пресеты `STANDARD`/`DETAILED`, `config_for_mode()`, суффиксы имён `output_tag()`. |
 | `requirements.txt` | Python-зависимости: `numpy>=1.24`, `Pillow>=10.0`, `fastapi>=0.110`, `uvicorn>=0.29`, `python-multipart>=0.0.13`. |
@@ -64,6 +65,7 @@ FastAPI-бэкенд принимает исходные файлы через `
 | `tests/test_service.py` | `ConversionService`: маршрутизация фото/GIF/MP4, режимы, звук, лимиты 5/30 секунд, каталоги задач, безопасность `job_id`, ошибки. |
 | `tests/test_preprocess.py` | `load_image`: закрытие файла без `ResourceWarning`, прозрачность на чёрном, EXIF-ориентация. |
 | `tests/test_api.py` | `POST /uploads`: успешные загрузки всех форматов, лимиты размера и длительности, подмена расширения и MIME, повреждённые файлы, multipart-ошибки, безопасность имён, очистка временных файлов, настройки `upload_root`; 44 теста. |
+| `tests/test_jobs.py` | Jobs API: создание задач, режимы, звук, подтверждение обрезки GIF, ошибки валидации, `GET /jobs/{job_id}`, SQLite, сохранение между перезапусками, настройка `database_path`; 20 тестов. |
 
 ### Основные потоки данных
 
@@ -72,8 +74,10 @@ FastAPI-бэкенд принимает исходные файлы через `
 - **MP4→MP4:** probe → декодер FFmpeg (raw RGB) → планирование по первому кадру → рендер кадров → кодировщик FFmpeg (H.264) → временный MP4 → итоговый MP4.
 - **MP4→GIF:** probe → декодер FFmpeg → рендер → `_write_gif` (Pillow) → временный GIF → итоговый GIF.
 - **MP4-анимация:** probe → декодер с ограничением `-t` → планирование → рендер не более `floor(5 × fps)` кадров → кодировщик H.264 без звука → `*_ascii_anim.mp4`.
-- **Backend:** `uvicorn api.main:app` → `create_app()` читает `Settings` → lifespan создаёт `ConversionService` с корнем задач → `GET /health`; будущие эндпоинты получают сервис через `Depends(get_conversion_service)`.
+- **Backend:** `uvicorn api.main:app` → `create_app()` читает `Settings` → lifespan создаёт `ConversionService`, создаёт и инициализирует `JobStore` (SQLite) → `GET /health`; эндпоинты получают сервис через `Depends(get_conversion_service)`.
 - **Загрузка (`POST /uploads`):** multipart-поток → проверка `Content-Length` → построчный разбор потока с лимитом по фактическому типу → временный `.<uuid>.partial` → проверка содержимого (Pillow или FFprobe) → `os.replace` в `<upload_root>/<upload_id>.<расширение по содержимому>` → JSON с метаданными. Конвертация не запускается.
+- **Создание задачи (`POST /jobs`):** JSON с `upload_id` и параметрами → валидация полей → `uploads.find_upload` → повторный `inspect_file` → проверка `confirm_truncate` → `JobStore.create` → запись `queued` в SQLite → JSON `201`. Конвертация не запускается.
+- **Получение задачи (`GET /jobs/{job_id}`):** параметризованный запрос к SQLite → `200` с записью задачи или `404 job_not_found`.
 
 ## 3. Реализованные возможности
 
@@ -88,15 +92,16 @@ FastAPI-бэкенд принимает исходные файлы через `
 | MP4-анимация | `convert_video(..., animation=True)`: MP4 H.264 без звука, имя `*_ascii_anim.mp4`, всегда стандартный режим, не длиннее 5 секунд, без промежуточного MP4. | Реализовано. Автотесты: 6/6 OK на Linux (FFmpeg 6.1, DejaVu). Вручную проверено на Windows: обработка запускается, на выходе MP4 H.264 без звука, стандартный режим работает, результаты просмотрены и одобрены. Полный набор Windows после удаления GIF→GIF: 58/58 OK. |
 | CLI | Формат результата: анимированный GIF → MP4, для видео — MP4 или GIF; выбор режима и звука; подтверждение обрезки; отмена без создания файлов; понятные ошибки, коды возврата. | Реализовано; автотестами CLI не покрыт. Импорт `main` проверен на Linux; MP4-анимация и GIF→MP4 вручную проверены на Windows; отдельного автотеста CLI нет. |
 | Статистика символов | CSV рядом с PNG: код, символ, количество, доли, плотность глифа. | Реализовано; отдельной проверки содержимого CSV в тестах нет. |
-| Backend (FastAPI) | `create_app()`, `GET /health` → `{"status":"ok"}`, настройки из `ASCII_API_*`, `ConversionService` в `app.state`, dependency `get_conversion_service`, подключён роутер загрузки. | Проверено 12.12.2026 через FastAPI TestClient и реальный `uvicorn`: health 200/ok; dependency возвращает тот же `ConversionService` с корнем из настроек; неверный `ASCII_API_LOG_LEVEL` даёт `SettingsError`. |
+| Backend (FastAPI) | `create_app()`, `GET /health` → `{"status":"ok"}`, настройки из `ASCII_API_*`, `ConversionService` и `JobStore` в `app.state`, dependency `get_conversion_service`, роутер загрузки и задач, общий формат ошибок валидации. | Проверено 12.12.2026 через FastAPI TestClient и реальный `uvicorn`: health 200/ok; dependency возвращает тот же `ConversionService` с корнем из настроек; неверный `ASCII_API_LOG_LEVEL` даёт `SettingsError`. |
 | Загрузка файлов (`POST /uploads`) | Потоковый приём multipart-поля `file` с лимитом во время чтения; формат по сигнатуре; проверка Pillow/FFprobe; сохранение `<upload_id>.<расширение по содержимому>`; метаданные в JSON; `requires_confirmation` для GIF длиннее 5 секунд. Конвертация не запускается. | 44 API-теста: успешные загрузки JPG/PNG/WEBP/GIF/MP4, лимиты 15/20/50 МБ, 30 секунд для MP4, 50 МП, подмена расширения/MIME, повреждённые файлы, multipart-ошибки, очистка временных файлов, безопасность имён, настройки `upload_root`. Реальная проверка 12.12.2026 через `uvicorn` + HTTP: health 200, PNG загружен, файл на диске совпадает побайтно, задача не создана. |
+| Jobs API (`POST /jobs`, `GET /jobs/{job_id}`) | Создание задачи со статусом `queued` для сохранённой загрузки; параметры `upload_id`, `mode`, `keep_audio`, `confirm_truncate`; повторная проверка файла; анимированный GIF принудительно в Standard; GIF длиннее 5 секунд требует подтверждения; запись в SQLite и чтение по `job_id`. Автоматическая конвертация не запускается. | 20 тестов: создание задач для фото, статического и анимированного GIF, MP4; режимы и звук; подтверждение обрезки; ошибки валидации и неизвестные ID; SQLite и сохранение между перезапусками. Реальная проверка 12.12.2026 через `uvicorn` + HTTP: upload → job → get, перезапуск и повторный get; длинный GIF, MP4 с `keep_audio=false`. |
 
 ## 4. Технические решения и ограничения
 
 ### Технологии и зависимости
 
-- Python, `numpy`, `Pillow`, `fastapi`, `uvicorn`, `python-multipart`. Внешние программы: `ffmpeg` и `ffprobe` (обязательны для видео; пути можно задать через `FFMPEG_PATH`/`FFPROBE_PATH`).
-- `python-multipart` используется для потокового разбора multipart: Starlette сначала принимает файл `UploadFile` целиком, поэтому лимит проверяется во время чтения собственного потока. `httpx` нужен только для `fastapi.testclient`; в `requirements.txt` не входит, без него `tests/test_api.py` пропускается.
+- Python, `numpy`, `Pillow`, `fastapi`, `uvicorn`, `python-multipart`; для хранения задач используется стандартный `sqlite3` без ORM и без дополнительных зависимостей. Внешние программы: `ffmpeg` и `ffprobe` (обязательны для видео; пути можно задать через `FFMPEG_PATH`/`FFPROBE_PATH`).
+- `python-multipart` используется для потокового разбора multipart: Starlette сначала принимает файл `UploadFile` целиком, поэтому лимит проверяется во время чтения собственного потока. `httpx` нужен только для `fastapi.testclient`; в `requirements.txt` не входит, без него API-тесты (`tests/test_api.py`, `tests/test_jobs.py`) пропускаются.
 - OpenCV не используется: бывшие операции OpenCV заменены NumPy/Pillow.
 - FFmpeg вызывается через `subprocess` без shell; видео передаётся потоком raw RGB через pipe, без загрузки всего файла в память.
 - Минимальная версия Python в репозитории не зафиксирована; фактически проверялась 3.13.15. Минимальная версия FFmpeg не зафиксирована: код проверяет наличие `-fps_mode` и откатывается на `-vsync`.
@@ -138,10 +143,11 @@ FastAPI-бэкенд принимает исходные файлы через `
 ### Backend (FastAPI)
 
 - Приложение создаётся `api.main.create_app()`; модульный `app` читает настройки при импорте. Запуск: `uvicorn api.main:app`.
-- Настройки: `ASCII_API_OUTPUT_ROOT` (по умолчанию `<проект>/output/jobs`), `ASCII_API_UPLOAD_ROOT` (по умолчанию `<проект>/output/uploads`) и `ASCII_API_LOG_LEVEL` (`DEBUG`, `INFO`, `WARNING`, `ERROR`; по умолчанию `INFO`, регистр не важен). Относительные пути считаются от текущей директории запуска. Неверный уровень — `SettingsError`. Корни задач и загрузок обязаны быть разными директориями и не вкладываться друг в друга; иначе `SettingsError` при создании `Settings` и остановка запуска.
-- В lifespan создаётся настоящий `engine.service.ConversionService`; создание сервиса не требует FFmpeg и шрифта. `GET /health` от них не зависит.
-- Зависимость `get_conversion_service(request)` возвращает `request.app.state.conversion_service`.
-- `POST /uploads` подключён через `api.routes.router`; загрузка и конвертация разделены: endpoint только принимает и сохраняет исходный файл.
+- Настройки: `ASCII_API_OUTPUT_ROOT` (по умолчанию `<проект>/output/jobs`), `ASCII_API_UPLOAD_ROOT` (по умолчанию `<проект>/output/uploads`), `ASCII_API_DATABASE_PATH` (по умолчанию `<проект>/output/ascii_app.sqlite3`) и `ASCII_API_LOG_LEVEL` (`DEBUG`, `INFO`, `WARNING`, `ERROR`; по умолчанию `INFO`, регистр не важен). Относительные пути считаются от текущей директории запуска. Неверный уровень — `SettingsError`. Корни задач и загрузок обязаны быть разными директориями и не вкладываться друг в друга; иначе `SettingsError` при создании `Settings` и остановка запуска. Файл БД лежит в `output/`, который исключён из Git.
+- В lifespan создаётся `engine.service.ConversionService`, создаётся и инициализируется `JobStore` (создаются родительская директория и таблица `jobs`). Создание сервиса не требует FFmpeg и шрифта. `GET /health` от них не зависит.
+- Зависимость `get_conversion_service(request)` возвращает `request.app.state.conversion_service`; `request.app.state.job_store` — хранилище задач.
+- Через `api.routes.router` подключены `POST /uploads`, `POST /jobs` и `GET /jobs/{job_id}`; ни загрузка, ни создание задачи конвертацию не запускают.
+- Неверные тела JSON-запросов обрабатываются общим `RequestValidationError` и возвращаются как `{"error": {"code": "invalid_request", ...}}` с HTTP 422.
 
 ### Загрузка файлов (`POST /uploads`)
 
@@ -155,8 +161,22 @@ FastAPI-бэкенд принимает исходные файлы через `
 - Клиентские имя, расширение и MIME-тип не участвуют в пути и проверках: формат берётся по содержимому, файл сохраняется как `<upload_id>.<jpg|png|webp|gif|mp4>`, а очищенное исходное имя возвращается только в JSON.
 - Ответ содержит `upload_id`, `status`, `file_type`, `format`, `original_filename`, `size_bytes`, `width`, `height`, `duration_seconds`, `frame_count`, `has_audio`, `requires_confirmation`, `max_processing_seconds`.
 - Ошибки возвращаются как `{"error": {"code", "message", "details"}}` без traceback и серверных путей: 400 `invalid_file` / `unsupported_format` / `invalid_request`, 413 `file_too_large`, 422 `missing_file` / `video_too_long` / `image_too_large` / `animated_image_not_supported`, 500 `storage_error` / `internal_error` / `video_check_unavailable`.
-- Метаданные загрузки на диске не хранятся: по `upload_id` сейчас находится только сам файл. Очистки старых загрузок и брошенных `.partial` после аварийного завершения сервера нет; общего лимита на параллельные загрузки в одном процессе тоже нет.
-- Пока нет: эндпоинтов конвертации, job-модели, авторизации Telegram и CORS. `ConversionService` синхронный и файловый; его вызовы нельзя выполнять в event loop.
+- Метаданные загрузки на диске не хранятся: по `upload_id` находится только сам файл; Jobs API повторно проверяет его через `inspect_file`. Очистки старых загрузок и брошенных `.partial` после аварийного завершения сервера нет; общего лимита на параллельные загрузки в одном процессе тоже нет.
+- Пока нет: worker'а, эндпоинтов запуска конвертации и выдачи результата, авторизации Telegram и CORS. `ConversionService` синхронный и файловый; его вызовы нельзя выполнять в event loop.
+
+### Jobs API (`POST /jobs`, `GET /jobs/{job_id}`)
+
+- `POST /jobs` принимает JSON: `upload_id` (32 hex-символа), `mode` (`standard` или `detailed`, по умолчанию `standard`), `keep_audio` (`StrictBool`, по умолчанию `true`), `confirm_truncate` (`StrictBool`, по умолчанию `false`). Лишние поля, неверные типы и неверный формат `upload_id` дают 422 `invalid_request`.
+- `upload_id` проверяется по шаблону `^[0-9a-f]{32}$`; `uploads.find_upload` ищет файл `<upload_id>.<jpg|png|webp|gif|mp4>` в корне загрузок. Неизвестный `upload_id` — 404 `upload_not_found`.
+- Найденный файл повторно проверяется `uploads.inspect_file`; ошибки содержимого возвращаются как 422, недоступность FFmpeg — 500 `video_check_unavailable`, ошибка чтения — 500 `storage_error`.
+- `mode`: анимированный GIF принудительно обрабатывается в `standard`, как в `ConversionService`; в ответе возвращается фактически применяемый режим. Для остальных файлов сохраняется запрошенный режим.
+- `keep_audio` сохраняется только для видео (`video`); для изображений и анимаций в БД записывается `NULL`.
+- `confirm_truncate` учитывается только для GIF длиннее 5 секунд (с допуском 0,05 с). Без `true` возвращается 422 `truncation_required` с `source_seconds` и `limit_seconds`; с `true` задача создаётся с `confirm_truncate=true`. Для остальных файлов значение игнорируется и сохраняется `false`.
+- Успешный `POST /jobs` — 201 с `job_id`, `upload_id`, `status=queued`, `file_type`, `format`, `mode`, `keep_audio`, `confirm_truncate`, `created_at`, `updated_at`, `result_path=null`, `error_code=null`.
+- `GET /jobs/{job_id}` — 200 с той же записью или 404 `job_not_found`.
+- SQLite: `JobStore` открывает соединение на каждую операцию и закрывает его; `init()` создаёт родительскую директорию и таблицу `jobs`. Записи сохраняются между перезапусками. Определены статусы `queued`, `running`, `completed`, `failed`, `cancelled`, но сейчас создаётся только `queued`.
+- Worker не реализован: задачи не обрабатываются, `result_path` и `error_code` остаются `null`; автоматическая конвертация через Jobs API не запускается.
+- Одна загрузка может породить несколько задач; ограничения на это нет.
 
 ### Ограничения и важные решения
 
@@ -193,8 +213,9 @@ FastAPI-бэкенд принимает исходные файлы через `
 - MP4→GIF через прежний Pillow-путь, всегда стандартный режим, ровно 5 секунд при обрезке.
 - MP4-анимация H.264 без звука, стандартный режим, лимит 5 секунд, без промежуточного MP4.
 - CLI: анимированный GIF автоматически конвертируется в MP4, для видео доступен выбор MP4 или GIF; подтверждение обрезки и отмена без создания файлов.
-- FastAPI Backend: `create_app()`, `GET /health`, настройки из переменных окружения, `ConversionService` в `app.state`, dependency для эндпоинтов и подключённый роутер загрузки.
+- FastAPI Backend: `create_app()`, `GET /health`, настройки из переменных окружения, `ConversionService` и `JobStore` в `app.state`, dependency для эндпоинтов, роутер загрузки и задач.
 - `POST /uploads`: потоковый приём и проверка файлов с лимитами, безопасное сохранение под сгенерированным именем, метаданные в ответе; конвертация не запускается.
+- Jobs API: `POST /jobs` создаёт задачу `queued` для сохранённой загрузки с проверкой параметров, `GET /jobs/{job_id}` читает задачу; данные хранятся в SQLite и переживают перезапуск. Worker'а и автоматической конвертации пока нет.
 
 ### Проверено фактически
 
@@ -208,8 +229,10 @@ FastAPI-бэкенд принимает исходные файлы через `
 - **Windows, 12.12.2026:** полный набор — **76 тестов, 76/76 OK, 0 пропусков** (58 прежних + `tests.test_service` 15 + `tests.test_preprocess` 3).
 - **Windows, 12.12.2026, Backend-каркас:** FastAPI TestClient — `GET /health` вернул `200 {"status":"ok"}`; dependency вернула тот же `ConversionService` с корнем из настроек; неверный `ASCII_API_LOG_LEVEL` дал `SettingsError`.
 - **Windows, 12.12.2026, `POST /uploads`:** полный набор — **120 тестов, 120/120 OK, 0 пропусков, 34,1 с** (76 прежних + 44 API-теста); `py_compile` новых и изменённых файлов — без ошибок.
+- **Windows, 12.12.2026, Jobs API:** полный набор — **140 тестов, 140/140 OK, 0 пропусков, 34,3 с** (120 прежних + 20 `tests.test_jobs`); `py_compile` новых и изменённых файлов — без ошибок.
 - **Windows, 12.12.2026, реальный HTTP:** `uvicorn api.main:app` с временными `ASCII_API_OUTPUT_ROOT`/`ASCII_API_UPLOAD_ROOT`; `GET /health` — `200 {"status":"ok"}`; PNG через `POST /uploads` — `200`, `status=ready`, `format=png`; сохранённый файл совпадает с отправленным побайтно; каталог задач не создавался.
-- В `tests/` сейчас **120 тестовых методов**; полный набор на Windows — 120/120 OK, 0 пропусков.
+- **Windows, 12.12.2026, реальный HTTP Jobs API:** upload → `POST /jobs` (`201`, `queued`) → `GET /jobs/{id}`; после перезапуска сервера задача читается с теми же данными; длинный GIF без подтверждения — `422 truncation_required`, с подтверждением — `201`; MP4 с `keep_audio=false` — `201`; каталог результатов при создании задачи не создавался.
+- В `tests/` сейчас **140 тестовых методов**; полный набор на Windows — 140/140 OK, 0 пропусков.
 
 ### Требует проверки
 
@@ -222,6 +245,6 @@ FastAPI-бэкенд принимает исходные файлы через `
 ### Незавершённые задачи и следующий этап
 
 1. **Автоматический контроль размера результата** — не реализован. Ориентир 5–10 МБ; ручная выборка MP4-анимации была примерно в этих пределах, отдельный сложный тест дал около 8,9 МБ, но гарантии нет.
-2. **HTTP-эндпоинты Backend** — загрузка файла готова (`POST /uploads`); не реализованы конвертация, job-модель, статус, выдача результата, отмена, авторизация Telegram и CORS. `ConversionService` вызывать только вне event loop (threadpool/worker).
-3. **Telegram-бот** — конечная цель проекта, ещё не начат. Текущий этап — локальный движок и Backend с загрузкой файлов.
+2. **HTTP-эндпоинты Backend** — загрузка файла (`POST /uploads`) и Jobs API (`POST /jobs`, `GET /jobs/{job_id}`) готовы; не реализованы worker и автоматическая конвертация по задаче, выдача результата, отмена, авторизация Telegram и CORS. `ConversionService` вызывать только вне event loop (threadpool/worker).
+3. **Telegram-бот** — конечная цель проекта, ещё не начат. Текущий этап — локальный движок и Backend с загрузкой файлов и Jobs API.
 4. **Старые функции MP4→GIF.** `_write_gif()`, `_write_gif_stream()` и `_GifStreamWriter` сохранены и используются в MP4→GIF; их дальнейшая судьба решается только при переработке этого режима.
