@@ -1,0 +1,267 @@
+"""Обработчики Telegram: /start, приём фото, GIF и MP4, подтверждение обрезки GIF, выдача результата.
+
+Поток: скачать файл из Telegram во временный файл -> POST /uploads -> (вопрос про обрезку GIF) -> POST /jobs ->
+опрос GET /jobs/{id} через asyncio.sleep -> GET /jobs/{id}/result во временный файл -> отправка пользователю.
+Пользователю показываются только тексты из bot.texts; причины ошибок Backend пишутся в лог кодом.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import tempfile
+import time
+from pathlib import Path
+
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from . import texts
+from .api_client import BackendClient, BackendError
+from .state import ChatGuard, PendingConfirmations
+
+logger = logging.getLogger("ascii_bot")
+router = Router()
+
+TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024      # getFile стандартного Bot API
+TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024        # отправка файла ботом
+POLL_SECONDS = 2.0
+JOB_TIMEOUT_SECONDS = 20 * 60
+MAX_POLL_ERRORS = 5                             # подряд неудачных опросов, после чего обработка прекращается
+DEFAULT_TRUNCATE_SECONDS = 5.0
+
+DOCUMENT_MIME = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
+                 "video/mp4": ".mp4"}
+DOCUMENT_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4"}
+
+
+# ----------------------------------------------------------------------------- вспомогательное
+
+
+async def _say(status: Message, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
+    """Обновляет служебное сообщение; если его нельзя изменить - отправляет новое."""
+    try:
+        await status.edit_text(text, reply_markup=reply_markup)
+    except TelegramAPIError:
+        try:
+            await status.answer(text, reply_markup=reply_markup)
+        except TelegramAPIError:
+            logger.warning("Не удалось отправить сообщение пользователю")
+
+
+def _confirm_keyboard(upload_id: str, seconds: float) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=texts.BTN_YES.format(seconds=seconds), callback_data=f"gif:y:{upload_id}"),
+        InlineKeyboardButton(text=texts.BTN_NO, callback_data=f"gif:n:{upload_id}")]])
+
+
+# ----------------------------------------------------------------------------- команды и приём файлов
+
+
+@router.message(CommandStart())
+@router.message(Command("help"))
+async def cmd_start(message: Message) -> None:
+    await message.answer(texts.START)
+
+
+@router.message(F.animation)             # GIF из Telegram приходит как animation (чаще всего MP4 без звука)
+async def on_animation(message: Message, bot: Bot, backend: BackendClient, pending: PendingConfirmations,
+                       guard: ChatGuard) -> None:
+    anim = message.animation
+    suffix = ".gif" if anim.mime_type == "image/gif" else ".mp4"
+    await _intake(message, bot, backend, pending, guard, anim.file_id, anim.file_size, suffix)
+
+
+@router.message(F.photo)
+async def on_photo(message: Message, bot: Bot, backend: BackendClient, pending: PendingConfirmations,
+                   guard: ChatGuard) -> None:
+    photo = max(message.photo, key=lambda p: (p.file_size or 0, p.width * p.height))     # самый большой размер
+    await _intake(message, bot, backend, pending, guard, photo.file_id, photo.file_size, ".jpg")
+
+
+@router.message(F.video)
+async def on_video(message: Message, bot: Bot, backend: BackendClient, pending: PendingConfirmations,
+                   guard: ChatGuard) -> None:
+    video = message.video
+    await _intake(message, bot, backend, pending, guard, video.file_id, video.file_size, ".mp4")
+
+
+@router.message(F.document)
+async def on_document(message: Message, bot: Bot, backend: BackendClient, pending: PendingConfirmations,
+                      guard: ChatGuard) -> None:
+    doc = message.document
+    suffix = DOCUMENT_MIME.get((doc.mime_type or "").lower())
+    if suffix is None:
+        ext = Path(doc.file_name or "").suffix.lower()
+        suffix = ext if ext in DOCUMENT_SUFFIXES else None
+    if suffix is None:
+        await message.answer(texts.UNSUPPORTED)
+        return
+    await _intake(message, bot, backend, pending, guard, doc.file_id, doc.file_size, suffix)
+
+
+@router.callback_query(F.data.startswith("gif:"))
+async def on_gif_confirmation(query: CallbackQuery, bot: Bot, backend: BackendClient, pending: PendingConfirmations,
+                              guard: ChatGuard) -> None:
+    try:
+        _, answer, upload_id = (query.data or "").split(":", 2)
+    except ValueError:
+        await query.answer()
+        return
+    status = query.message
+    if not isinstance(status, Message) or answer not in ("y", "n"):
+        await query.answer(texts.CONFIRM_EXPIRED, show_alert=True)
+        return
+    if not pending.take(upload_id, query.from_user.id):
+        await query.answer(texts.CONFIRM_EXPIRED, show_alert=True)
+        return
+    await query.answer()
+    if answer == "n":
+        await _say(status, texts.DECLINED)
+        return
+    if not guard.acquire(status.chat.id):
+        await _say(status, texts.BUSY)
+        return
+    try:
+        await _run_job(status, backend, upload_id, confirm_truncate=True)
+    finally:
+        guard.release(status.chat.id)
+
+
+@router.message()
+async def on_other(message: Message) -> None:
+    await message.answer(texts.NOT_A_FILE)
+
+
+# ----------------------------------------------------------------------------- обработка
+
+
+async def _intake(message: Message, bot: Bot, backend: BackendClient, pending: PendingConfirmations,
+                  guard: ChatGuard, file_id: str, file_size: int | None, suffix: str) -> None:
+    if file_size is not None and file_size > TELEGRAM_DOWNLOAD_LIMIT:
+        await message.answer(texts.TOO_BIG_TELEGRAM)
+        return
+    chat_id = message.chat.id
+    if not guard.acquire(chat_id):
+        await message.answer(texts.BUSY)
+        return
+    try:
+        status = await message.answer(texts.DOWNLOADING)
+        upload = await _download_and_upload(bot, backend, status, file_id, suffix)
+        if upload is None:
+            return
+        if upload.get("requires_confirmation"):
+            # Вопрос пользователю; задача создаётся только после согласия (обработчик on_gif_confirmation).
+            seconds = upload.get("max_processing_seconds") or DEFAULT_TRUNCATE_SECONDS
+            pending.add(upload["upload_id"], message.from_user.id if message.from_user else chat_id)
+            await _say(status, texts.confirm_question(seconds), _confirm_keyboard(upload["upload_id"], seconds))
+            return
+        await _run_job(status, backend, upload["upload_id"], confirm_truncate=False)
+    except Exception:
+        logger.exception("Непредвиденная ошибка обработки файла")
+        try:
+            await message.answer(texts.GENERIC_ERROR)
+        except TelegramAPIError:
+            pass
+    finally:
+        guard.release(chat_id)
+
+
+async def _download_and_upload(bot: Bot, backend: BackendClient, status: Message, file_id: str,
+                               suffix: str) -> dict | None:
+    """Telegram -> временный файл -> POST /uploads. При ошибке сообщает пользователю и возвращает None."""
+    with tempfile.TemporaryDirectory(prefix="ascii_bot_") as tmp:
+        src = Path(tmp) / f"input{suffix}"
+        try:
+            await bot.download(file_id, destination=src)
+        except TelegramBadRequest as exc:
+            too_big = "too big" in str(exc).lower()
+            logger.info("Telegram не отдал файл: %s", "too big" if too_big else "bad request")
+            await _say(status, texts.TOO_BIG_TELEGRAM if too_big else texts.DOWNLOAD_FAILED)
+            return None
+        except (TelegramAPIError, OSError, asyncio.TimeoutError):
+            logger.warning("Не удалось скачать файл из Telegram")
+            await _say(status, texts.DOWNLOAD_FAILED)
+            return None
+        try:
+            return await backend.upload(src, src.name)
+        except BackendError as err:
+            logger.info("Backend отклонил загрузку: %s", err.code)
+            await _say(status, texts.backend_error_text(err.code))
+            return None
+
+
+async def _run_job(status: Message, backend: BackendClient, upload_id: str, *, confirm_truncate: bool) -> None:
+    """POST /jobs -> опрос статуса -> результат пользователю."""
+    try:
+        job = await backend.create_job(upload_id, mode="standard", keep_audio=True, confirm_truncate=confirm_truncate)
+    except BackendError as err:
+        logger.info("Backend отклонил создание задачи: %s", err.code)
+        await _say(status, texts.backend_error_text(err.code))
+        return
+    job_id = job["job_id"]
+    logger.info("Создана задача %s", job_id)
+    await _say(status, texts.QUEUED)
+
+    final = await _wait_for_job(backend, status, job_id)
+    if final is None:
+        return
+    if final.get("status") != "completed":
+        logger.info("Задача %s завершилась ошибкой: %s", job_id, final.get("error_code"))
+        await _say(status, texts.job_error_text(final.get("error_code")))
+        return
+    await _deliver(status, backend, job_id)
+
+
+async def _wait_for_job(backend: BackendClient, status: Message, job_id: str) -> dict | None:
+    """Опрашивает задачу до completed/failed. None - ошибка или таймаут (пользователь уже уведомлён)."""
+    deadline = time.monotonic() + JOB_TIMEOUT_SECONDS
+    errors = 0
+    announced_running = False
+    while time.monotonic() < deadline:
+        try:
+            job = await backend.get_job(job_id)
+            errors = 0
+        except BackendError as err:
+            errors += 1
+            logger.warning("Опрос задачи %s не удался: %s", job_id, err.code)
+            if err.status == 404 or errors >= MAX_POLL_ERRORS:
+                await _say(status, texts.backend_error_text(err.code))
+                return None
+            await asyncio.sleep(POLL_SECONDS)
+            continue
+        state = job.get("status")
+        if state in ("completed", "failed", "cancelled"):
+            return job if state != "cancelled" else {"status": "failed", "error_code": "cancelled"}
+        if state == "running" and not announced_running:
+            announced_running = True
+            await _say(status, texts.RUNNING)
+        await asyncio.sleep(POLL_SECONDS)
+    logger.warning("Задача %s: превышено время ожидания", job_id)
+    await _say(status, texts.TIMEOUT)
+    return None
+
+
+async def _deliver(status: Message, backend: BackendClient, job_id: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="ascii_bot_") as tmp:
+        dest = Path(tmp) / "result"
+        try:
+            media_type = await backend.download_result(job_id, dest)
+        except BackendError as err:
+            logger.warning("Не удалось скачать результат задачи %s: %s", job_id, err.code)
+            await _say(status, texts.backend_error_text(err.code))
+            return
+        if dest.stat().st_size > TELEGRAM_UPLOAD_LIMIT:
+            await _say(status, texts.RESULT_TOO_BIG)
+            return
+        try:
+            if media_type == "video/mp4":
+                await status.answer_video(FSInputFile(dest, filename="ascii.mp4"), supports_streaming=True)
+            else:       # PNG отправляется документом: без сжатия и ограничений sendPhoto на размер и пропорции
+                await status.answer_document(FSInputFile(dest, filename="ascii.png"))
+        except TelegramAPIError:
+            logger.warning("Telegram не принял результат задачи %s", job_id)
+            await _say(status, texts.GENERIC_ERROR)
+            return
+    await _say(status, texts.DONE)
