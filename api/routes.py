@@ -4,17 +4,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.requests import ClientDisconnect
 
 from engine.config import STANDARD
 
 from . import uploads
-from .jobs import JOB_STATUSES, Job
+from .jobs import JOB_STATUSES, STATUS_COMPLETED, STATUS_FAILED, Job
 from .uploads import UploadError
 
 logger = logging.getLogger("ascii_api")
@@ -128,12 +129,11 @@ class JobResponse(BaseModel):
     confirm_truncate: bool                     # True: обрезка GIF подтверждена и действительно нужна
     created_at: str
     updated_at: str
-    result_path: str | None
-    error_code: str | None
+    error_code: str | None                     # result_path внутренний: файл отдаётся через GET /jobs/{job_id}/result
 
 
 def _job_response(job: Job) -> JobResponse:
-    return JobResponse(**vars(job))
+    return JobResponse(**vars(job))            # лишнее поле result_path pydantic отбрасывает (extra="ignore")
 
 
 @router.post(
@@ -198,3 +198,62 @@ async def get_job(job_id: str, request: Request):
     if job is None:
         return _error(404, "job_not_found", "Задача не найдена.", {"job_id": job_id})
     return _job_response(job)
+
+
+RESULT_MEDIA_TYPES = {".png": "image/png", ".mp4": "video/mp4"}     # единственные форматы результата движка
+_JOB_ID_RE = uploads.UPLOAD_ID_RE                                  # job_id - тоже uuid4().hex
+
+
+def _resolve_result(output_root: Path, job: Job) -> tuple[Path, str] | None:
+    """Путь результата из SQLite не доверенный: файл отдаётся, только если после resolve() (символические
+    ссылки раскрыты) он лежит внутри <output_root>/<job_id>/, это обычный файл и расширение из белого списка.
+    Возвращает (путь, MIME-тип) или None. Вызывать вне event loop (обращается к файловой системе)."""
+    if not job.result_path or not _JOB_ID_RE.fullmatch(job.job_id):
+        return None
+    try:
+        root = output_root.resolve()
+        job_dir = (root / job.job_id).resolve()
+        path = Path(job.result_path).resolve()
+        if job_dir.parent != root or job_dir not in path.parents:
+            logger.warning("Задача %s: путь результата вне каталога задачи, выдача отклонена", job.job_id)
+            return None
+        media_type = RESULT_MEDIA_TYPES.get(path.suffix.lower())
+        if media_type is None or not path.is_file():
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return path, media_type
+
+
+@router.get(
+    "/jobs/{job_id}/result",
+    response_class=FileResponse,
+    responses={200: {"content": {"image/png": {}, "video/mp4": {}}, "description": "Файл результата (PNG или MP4)"},
+               404: {"model": ErrorResponse, "description": "Задача не найдена (job_not_found) "
+                                                            "или файл результата отсутствует (result_not_found)"},
+               409: {"model": ErrorResponse, "description": "Задача не завершена (job_not_completed) "
+                                                            "или завершилась ошибкой (job_failed)"},
+               500: {"model": ErrorResponse, "description": "Внутренняя ошибка"}},
+)
+async def get_job_result(job_id: str, request: Request):
+    """Скачивание результата завершённой задачи: PNG (`image/png`) или MP4 (`video/mp4`) как вложение."""
+    state = request.app.state
+    try:
+        job = await asyncio.to_thread(state.job_store.get, job_id)
+    except Exception:
+        logger.exception("Не удалось прочитать задачу")
+        return _error(500, "storage_error", "Не удалось прочитать задачу. Попробуйте позже.")
+    if job is None:
+        return _error(404, "job_not_found", "Задача не найдена.", {"job_id": job_id})
+    if job.status == STATUS_FAILED:
+        return _error(409, "job_failed", "Задача завершилась ошибкой: результата нет.",
+                      {"job_id": job.job_id, "error_code": job.error_code})
+    if job.status != STATUS_COMPLETED:
+        return _error(409, "job_not_completed", "Задача ещё не завершена.",
+                      {"job_id": job.job_id, "status": job.status})
+
+    found = await asyncio.to_thread(_resolve_result, state.settings.output_root, job)
+    if found is None:
+        return _error(404, "result_not_found", "Файл результата не найден.", {"job_id": job.job_id})
+    path, media_type = found
+    return FileResponse(path, media_type=media_type, filename=f"ascii_{job.job_id}{path.suffix.lower()}")

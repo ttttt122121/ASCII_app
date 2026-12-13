@@ -1,4 +1,4 @@
-"""Тесты API задач: POST /jobs, GET /jobs/{job_id}, хранилище SQLite, Worker и настройка пути базы.
+"""Тесты API задач: POST /jobs, GET /jobs/{job_id}, скачивание результата, хранилище SQLite, Worker, настройка пути базы.
 
 Запуск: python -m unittest tests.test_jobs -v
 Нужны httpx и python-multipart; для MP4 ещё ffmpeg и ffprobe, для полного сценария Worker — Consolas Bold.
@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import sys
@@ -100,7 +101,7 @@ class JobApiTests(unittest.TestCase):
                          ("queued", "image", "png", "standard"))
         self.assertIsNone(body["keep_audio"])
         self.assertFalse(body["confirm_truncate"])
-        self.assertIsNone(body["result_path"])
+        self.assertNotIn("result_path", body)
         self.assertIsNone(body["error_code"])
         self.assertRegex(body["job_id"], r"^[0-9a-f]{32}$")
         self.assertEqual(body["created_at"], body["updated_at"])
@@ -233,6 +234,147 @@ class JobStoreAndSettingsTests(unittest.TestCase):
             raw = str(Path(tmp) / "x.sqlite3")
             self.assertEqual(Settings.from_env({"ASCII_API_DATABASE_PATH": raw}).database_path, Path(raw).resolve())
         self.assertEqual(Settings.from_env({"ASCII_API_DATABASE_PATH": "  "}).database_path, Settings().database_path)
+
+
+class JobResultTests(unittest.TestCase):
+    """Скачивание результата: MIME, Content-Disposition, статусы и защита от выхода за каталог задачи."""
+
+    PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"result-bytes"
+    MP4_BYTES = b"\x00\x00\x00\x18ftypmp42" + b"result-bytes"
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="result root "))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = make_settings(self.root)
+        self.store = JobStore(self.settings.database_path)
+        self.store.init()
+        self.client = TestClient(create_app(self.settings, run_worker=False))
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+
+    def new_job(self, **kw):
+        params = dict(upload_id=uuid.uuid4().hex, file_type="image", format="png", mode="standard",
+                      keep_audio=None, confirm_truncate=False)
+        params.update(kw)
+        return self.store.create(**params)
+
+    def claimed(self, **kw):
+        job = self.new_job(**kw)
+        self.assertIsNotNone(self.store.claim_next())
+        return job
+
+    def completed(self, ext: str = "png", data: bytes | None = None, **kw):
+        job = self.claimed(**kw)
+        job_dir = self.settings.output_root / job.job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        path = job_dir / f"result.{ext}"
+        path.write_bytes(data if data is not None else (self.PNG_BYTES if ext == "png" else self.MP4_BYTES))
+        self.assertTrue(self.store.complete(job.job_id, str(path)))
+        return job, path
+
+    def error(self, resp, status: int, code: str) -> dict:
+        self.assertEqual(resp.status_code, status, resp.text)
+        self.assertEqual(resp.json()["error"]["code"], code)
+        return resp.json()["error"]
+
+    # ---------------------------------------------------------------- успешная отдача
+
+    def test_png_result_is_attachment(self):
+        job, path = self.completed()
+        resp = self.client.get(f"/jobs/{job.job_id}/result")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["content-type"], "image/png")
+        self.assertTrue(resp.headers["content-disposition"].startswith("attachment"))
+        self.assertIn(f"ascii_{job.job_id}.png", resp.headers["content-disposition"])
+        self.assertEqual(resp.content, path.read_bytes())
+
+    def test_mp4_result_is_attachment(self):
+        job, path = self.completed(ext="mp4", data=self.MP4_BYTES,
+                                   file_type="video", format="mp4", keep_audio=True)
+        resp = self.client.get(f"/jobs/{job.job_id}/result")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["content-type"], "video/mp4")
+        self.assertIn(f"ascii_{job.job_id}.mp4", resp.headers["content-disposition"])
+        self.assertEqual(resp.content, path.read_bytes())
+
+    def test_job_response_does_not_expose_result_path(self):
+        job, _ = self.completed()
+        body = self.client.get(f"/jobs/{job.job_id}").json()
+        self.assertNotIn("result_path", body)
+        self.assertEqual(body["status"], "completed")
+
+    # ---------------------------------------------------------------- статусы
+
+    def test_queued_and_running_return_409(self):
+        running = self.claimed()                 # создан раньше, поэтому claim_next берёт именно его
+        queued = self.new_job()
+        for job, status in ((queued, "queued"), (running, "running")):
+            err = self.error(self.client.get(f"/jobs/{job.job_id}/result"), 409, "job_not_completed")
+            self.assertEqual(err["details"]["status"], status)
+
+    def test_failed_returns_409_with_error_code(self):
+        job = self.claimed()
+        self.assertTrue(self.store.fail(job.job_id, "font_error"))
+        err = self.error(self.client.get(f"/jobs/{job.job_id}/result"), 409, "job_failed")
+        self.assertEqual(err["details"]["error_code"], "font_error")
+
+    def test_unknown_job_returns_job_not_found(self):
+        for job_id in (uuid.uuid4().hex, "not-an-id"):
+            self.error(self.client.get(f"/jobs/{job_id}/result"), 404, "job_not_found")
+
+    # ---------------------------------------------------------------- отсутствие и защита пути
+
+    def test_missing_result_file_returns_result_not_found(self):
+        job = self.claimed()
+        missing = self.settings.output_root / job.job_id / "missing.png"
+        self.assertTrue(self.store.complete(job.job_id, str(missing)))
+        self.error(self.client.get(f"/jobs/{job.job_id}/result"), 404, "result_not_found")
+
+    def test_result_outside_job_directory_is_rejected(self):
+        outside = self.root / "outside.png"
+        outside.write_bytes(self.PNG_BYTES)
+        job = self.claimed()
+        self.assertTrue(self.store.complete(job.job_id, str(outside)))
+        self.error(self.client.get(f"/jobs/{job.job_id}/result"), 404, "result_not_found")
+
+    def test_dotdot_path_outside_job_directory_is_rejected(self):
+        outside = self.settings.output_root / "outside.png"
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_bytes(self.PNG_BYTES)
+        job = self.claimed()
+        traversal = self.settings.output_root / job.job_id / ".." / "outside.png"
+        self.assertTrue(self.store.complete(job.job_id, str(traversal)))
+        self.error(self.client.get(f"/jobs/{job.job_id}/result"), 404, "result_not_found")
+
+    def test_directory_or_unknown_extension_is_rejected(self):
+        job = self.claimed()
+        job_dir = self.settings.output_root / job.job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / "fake.png").mkdir()
+        self.assertTrue(self.store.complete(job.job_id, str(job_dir / "fake.png")))
+        self.error(self.client.get(f"/jobs/{job.job_id}/result"), 404, "result_not_found")
+
+        other = self.claimed()
+        other_dir = self.settings.output_root / other.job_id
+        other_dir.mkdir(parents=True, exist_ok=True)
+        text = other_dir / "result.txt"
+        text.write_text("not a result")
+        self.assertTrue(self.store.complete(other.job_id, str(text)))
+        self.error(self.client.get(f"/jobs/{other.job_id}/result"), 404, "result_not_found")
+
+    def test_symlink_to_outside_is_rejected(self):
+        outside = self.root / "outside.png"
+        outside.write_bytes(self.PNG_BYTES)
+        job = self.claimed()
+        job_dir = self.settings.output_root / job.job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        link = job_dir / "link.png"
+        try:
+            os.symlink(outside, link)
+        except OSError as exc:
+            self.skipTest(f"символические ссылки недоступны: {exc}")
+        self.assertTrue(self.store.complete(job.job_id, str(link)))
+        self.error(self.client.get(f"/jobs/{job.job_id}/result"), 404, "result_not_found")
 
 
 class WorkerTests(unittest.TestCase):
@@ -450,9 +592,17 @@ class WorkerEndToEndTests(unittest.TestCase):
 
             self.assertEqual(body["status"], "completed", body)
             self.assertIsNone(body["error_code"])
-            result = Path(body["result_path"])
+            self.assertNotIn("result_path", body)
+            stored = JobStore(settings.database_path).get(job_id)
+            result = Path(stored.result_path)
             self.assertTrue(result.is_file(), result)
             self.assertEqual(result.parent, settings.output_root / job_id)
+
+            download = client.get(f"/jobs/{job_id}/result")
+            self.assertEqual(download.status_code, 200)
+            self.assertEqual(download.headers["content-type"], "image/png")
+            self.assertIn(f"ascii_{job_id}.png", download.headers["content-disposition"])
+            self.assertEqual(download.content, result.read_bytes())
 
 
 if __name__ == "__main__":
