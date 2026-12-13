@@ -77,9 +77,14 @@ class BackendClient:
             return await self._json("POST", "/uploads", data=form, timeout=TRANSFER_TIMEOUT)
 
     async def create_job(self, upload_id: str, *, mode: str = "standard", keep_audio: bool = True,
-                         confirm_truncate: bool = False) -> dict:
-        return await self._json("POST", "/jobs", json={"upload_id": upload_id, "mode": mode,
-                                                        "keep_audio": keep_audio, "confirm_truncate": confirm_truncate})
+                         confirm_truncate: bool = False, animation: bool = False) -> dict:
+        """POST /jobs. animation=True - только для MP4, пришедшего из Telegram как анимация (GIF): Backend
+        применяет правила GIF. Поле отправляется лишь при True, поэтому запросы для остальных файлов не меняются."""
+        body: dict = {"upload_id": upload_id, "mode": mode, "keep_audio": keep_audio,
+                      "confirm_truncate": confirm_truncate}
+        if animation:
+            body["animation"] = True
+        return await self._json("POST", "/jobs", json=body)
 
     async def get_job(self, job_id: str) -> dict:
         return await self._json("GET", f"/jobs/{job_id}")

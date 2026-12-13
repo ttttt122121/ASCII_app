@@ -74,9 +74,10 @@ class Worker:
             if found is None:
                 error_code = ERROR_FILE_NOT_FOUND
             else:
+                extra = {"animation": True} if job.file_type == "animation" and job.format == "mp4" else {}
                 result = self._service.convert(
                     found[0], job.mode, keep_audio=True if job.keep_audio is None else job.keep_audio,
-                    allow_truncation=job.confirm_truncate, job_id=job.job_id)
+                    allow_truncation=job.confirm_truncate, job_id=job.job_id, **extra)
                 result_path = str(result.output_path)
         except ConversionError as err:
             error_code = err.code

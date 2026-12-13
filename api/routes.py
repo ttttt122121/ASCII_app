@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import uuid
 from pathlib import Path
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.requests import ClientDisconnect
 
 from engine.config import STANDARD
+from engine.media import GIF_WARN_TOLERANCE
 
 from . import uploads
 from .jobs import JOB_STATUSES, STATUS_COMPLETED, STATUS_FAILED, Job
@@ -115,7 +117,8 @@ class JobCreateRequest(BaseModel):
     upload_id: str = Field(pattern=uploads.UPLOAD_ID_RE.pattern)
     mode: Literal["standard", "detailed"] = "standard"
     keep_audio: StrictBool = True              # учитывается только для MP4
-    confirm_truncate: StrictBool = False       # учитывается только для GIF длиннее лимита
+    confirm_truncate: StrictBool = False       # учитывается только для GIF и MP4-анимации длиннее лимита
+    animation: StrictBool = False              # только для MP4: обработать как GIF-анимацию (см. create_job)
 
 
 class JobResponse(BaseModel):
@@ -148,6 +151,11 @@ async def create_job(body: JobCreateRequest, request: Request):
 
     Конвертация не запускается. Файл повторно проверяется теми же правилами, что и при загрузке.
     Анимированный GIF всегда обрабатывается в режиме `standard` (как в движке), `keep_audio` хранится только для MP4.
+
+    `animation=true` для MP4 (так Telegram передаёт GIF-анимации) включает правила GIF: задача получает
+    `file_type=animation` (формат остаётся `mp4`), режим `standard`, без звука, не больше 5 секунд; если видео
+    длиннее, нужен `confirm_truncate=true`. Для остальных файлов (в том числе обычного видео без этого флага
+    и настоящего GIF) `animation` игнорируется.
     """
     state = request.app.state
     found = await asyncio.to_thread(uploads.find_upload, state.settings.upload_root, body.upload_id)
@@ -163,10 +171,16 @@ async def create_job(body: JobCreateRequest, request: Request):
         logger.exception("Ошибка чтения загрузки")
         return _error(500, "storage_error", "Не удалось прочитать загруженный файл. Попробуйте позже.")
 
+    if body.animation and info.file_type == "video":
+        # MP4-анимация: правила GIF (5 секунд, без звука, standard); тип в задаче - animation, формат - mp4.
+        limit = uploads.LIMITS.animation_seconds
+        info = dataclasses.replace(info, file_type="animation", has_audio=None,
+                                   requires_confirmation=(info.duration_seconds or 0.0) > limit + GIF_WARN_TOLERANCE)
+
     if info.requires_confirmation and not body.confirm_truncate:
         limit = uploads.LIMITS.animation_seconds
         return _error(422, "truncation_required",
-                      f"GIF длится {info.duration_seconds:.1f} с, максимум {limit:g} с. "
+                      f"Анимация длится {info.duration_seconds:.1f} с, максимум {limit:g} с. "
                       "Для обработки первой части передайте confirm_truncate=true.",
                       {"source_seconds": info.duration_seconds, "limit_seconds": limit})
 

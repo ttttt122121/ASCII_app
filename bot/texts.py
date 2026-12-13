@@ -9,7 +9,7 @@ START = (
     "• видео MP4 до 30 секунд — получите MP4 со звуком.\n\n"
     "Ограничение Telegram для ботов: файл не больше 20 МБ.\n"
     "Фото лучше отправлять как файл («без сжатия»), чтобы сохранить качество.\n\n"
-    "Просто пришлите файл — остальное сделаю сам."
+    "Пришлите файл, затем выберите детализацию — Standard или Detailed."
 )
 UNSUPPORTED = "Этот формат не поддерживается. Пришлите фото (JPG, PNG, WEBP), GIF или видео MP4."
 NOT_A_FILE = "Пришлите фото, GIF или видео MP4. Список возможностей — команда /start."
@@ -25,6 +25,19 @@ DECLINED = "Хорошо, GIF не обрабатываю. Можете прис
 CONFIRM_EXPIRED = "Этот запрос устарел или уже обработан. Отправьте файл заново."
 BTN_YES = "Да, первые {seconds:g} с"
 BTN_NO = "Нет, отмена"
+BTN_STANDARD = "Standard"
+BTN_DETAILED = "Detailed"
+MODE_QUESTION = (
+    "Выберите детализацию:\n"
+    "• Standard — быстрее и легче;\n"
+    "• Detailed — больше деталей, дольше обработка.\n"
+    "Выбор действует только для этого файла."
+)
+MODE_NOTE_ANIMATION = "\n\nGIF и анимации всегда обрабатываются в режиме Standard."
+
+
+def mode_question(animation: bool) -> str:
+    return MODE_QUESTION + (MODE_NOTE_ANIMATION if animation else "")
 
 
 def confirm_question(seconds: float) -> str:

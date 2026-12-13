@@ -61,6 +61,7 @@ class InputKind(str, Enum):
     PHOTO = "photo"
     STATIC_GIF = "static_gif"
     ANIMATED_GIF = "animated_gif"
+    ANIMATED_MP4 = "animated_mp4"      # MP4, обрабатываемый по правилам GIF (так Telegram передаёт GIF-анимации)
     VIDEO = "video"
 
 
@@ -107,7 +108,8 @@ class ConversionService:
         self._log = log or (lambda message: None)
 
     def convert(self, input_path: Path, mode: str = STANDARD, *, keep_audio: bool = True,
-                allow_truncation: bool = False, job_id: str | None = None) -> ConversionResult:
+                allow_truncation: bool = False, job_id: str | None = None,
+                animation: bool = False) -> ConversionResult:
         """Конвертирует файл.
 
         mode              - "standard" или "detailed" (анимированный GIF всегда обрабатывается в standard).
@@ -116,6 +118,9 @@ class ConversionService:
                             первые gif_max_seconds секунд; иначе ConversionError("truncation_required").
         job_id            - необязательный идентификатор задачи: одно имя каталога без '/', '\\', '..'
                             и без абсолютных путей (по умолчанию случайный uuid4); каталог должен быть новым.
+        animation         - только для MP4: обработать как GIF-анимацию (standard, без звука, не больше
+                            gif_max_seconds, подтверждение обрезки через allow_truncation). Для остальных
+                            файлов и обычного видео (по умолчанию) не учитывается.
         """
         path = Path(input_path)
         if mode not in MODES:
@@ -129,12 +134,12 @@ class ConversionService:
         elif suffix == GIF_SUFFIX:
             kind = InputKind.ANIMATED_GIF if is_animated_gif(path) else InputKind.STATIC_GIF
         elif suffix == VIDEO_SUFFIX:
-            kind = InputKind.VIDEO
+            kind = InputKind.ANIMATED_MP4 if animation else InputKind.VIDEO
         else:
             raise ConversionError("unsupported_format", f"Неподдерживаемый формат файла: {suffix or '(без расширения)'}. "
                                   "Допустимо: JPG, JPEG, PNG, WEBP, GIF, MP4.", {"suffix": suffix})
-        if kind is InputKind.ANIMATED_GIF and mode != STANDARD:
-            mode = STANDARD                                  # анимация GIF всегда в стандартном режиме
+        if kind in (InputKind.ANIMATED_GIF, InputKind.ANIMATED_MP4) and mode != STANDARD:
+            mode = STANDARD                                  # GIF-анимация всегда в стандартном режиме
 
         job_id = job_id or uuid.uuid4().hex
         if not _valid_job_id(job_id):
@@ -162,6 +167,8 @@ class ConversionService:
                 out, rtype, meta = self._photo(path, cfg)
             elif kind is InputKind.ANIMATED_GIF:
                 out, rtype, meta = self._animated_gif(path, cfg, allow_truncation)
+            elif kind is InputKind.ANIMATED_MP4:
+                out, rtype, meta = self._animated_mp4(path, cfg, allow_truncation)
             else:
                 out, rtype, meta = self._video(path, cfg, keep_audio)
         except ConversionError:
@@ -204,6 +211,32 @@ class ConversionService:
         plan = plans[0] if plans else None
         meta = {"source_seconds": seconds,
                 "truncated": plan is not None, "max_seconds": cfg.gif_max_seconds, "audio": False}
+        return out, ResultType.MP4, meta
+
+    def _animated_mp4(self, path: Path, cfg: EngineConfig, allow_truncation: bool) -> tuple[Path, ResultType, dict]:
+        """MP4 как GIF-анимация: convert_video(animation=True) - H.264 без звука, не больше gif_max_seconds."""
+        info = probe_video(path)
+        if info.duration > MAX_VIDEO_SECONDS:                # входной MP4 по-прежнему не длиннее 30 секунд
+            raise ConversionError("video_too_long",
+                                  f"Видео длится {info.duration:.1f} с, максимум {MAX_VIDEO_SECONDS:g} с.",
+                                  {"duration_seconds": info.duration, "max_seconds": MAX_VIDEO_SECONDS})
+        plans: list[GifPlan] = []
+
+        def confirm(plan: GifPlan) -> bool:                   # вызывается движком, только если видео заметно длиннее лимита
+            plans.append(plan)
+            return allow_truncation
+
+        try:
+            out = convert_video(info, cfg, to_gif=False, log=self._log, confirm=confirm, animation=True)
+        except ConversionCancelled:
+            plan = plans[0]
+            raise ConversionError(
+                "truncation_required",
+                f"Анимация длится {plan.source_seconds:.1f} с, максимум {plan.limit_seconds:g} с. "
+                "Для обработки первой части повторите вызов с allow_truncation=True.",
+                {"source_seconds": plan.source_seconds, "limit_seconds": plan.limit_seconds})
+        meta = {"source_seconds": info.duration, "truncated": bool(plans), "max_seconds": cfg.gif_max_seconds,
+                "audio": False}
         return out, ResultType.MP4, meta
 
     def _video(self, path: Path, cfg: EngineConfig, keep_audio: bool) -> tuple[Path, ResultType, dict]:
