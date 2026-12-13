@@ -14,8 +14,11 @@ CHUNK_BYTES = 256 * 1024
 JSON_TIMEOUT = aiohttp.ClientTimeout(total=30)
 TRANSFER_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=120)    # файлы: без общего лимита времени
 
+MAX_RESULT_BYTES = 50 * 1024 * 1024      # лимит Telegram на отправку файла ботом
+
 UNAVAILABLE = "backend_unavailable"
 BAD_RESPONSE = "bad_response"
+RESULT_TOO_BIG = "result_too_big"        # внутренний код клиента (не код Backend): результат больше max_bytes
 
 
 class BackendError(Exception):
@@ -81,8 +84,14 @@ class BackendClient:
     async def get_job(self, job_id: str) -> dict:
         return await self._json("GET", f"/jobs/{job_id}")
 
-    async def download_result(self, job_id: str, dest: Path) -> str:
-        """GET /jobs/{id}/result потоком в файл dest; возвращает MIME-тип (image/png или video/mp4)."""
+    async def download_result(self, job_id: str, dest: Path, max_bytes: int = MAX_RESULT_BYTES) -> str:
+        """GET /jobs/{id}/result потоком в файл dest; возвращает MIME-тип (image/png или video/mp4).
+
+        Размер контролируется во время скачивания: при превышении max_bytes загрузка немедленно прекращается
+        (соединение закрывается), частично записанный файл удаляется и выбрасывается BackendError(RESULT_TOO_BIG).
+        Файл dest не остаётся и при любой другой ошибке или отмене.
+        """
+        ok = False
         try:
             async with self._session.get(f"{self._base}/jobs/{job_id}/result", timeout=TRANSFER_TIMEOUT) as resp:
                 if resp.status >= 400:
@@ -91,10 +100,20 @@ class BackendClient:
                     except ValueError:
                         data = None
                     raise _error_from(resp.status, data)
+                if resp.content_length is not None and resp.content_length > max_bytes:
+                    raise BackendError(RESULT_TOO_BIG, resp.status)           # размер известен заранее: не скачиваем
                 media_type = resp.content_type
+                written = 0
                 with dest.open("wb") as out:
                     async for chunk in resp.content.iter_chunked(CHUNK_BYTES):
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise BackendError(RESULT_TOO_BIG, resp.status)
                         await asyncio.to_thread(out.write, chunk)
+                ok = True
                 return media_type
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise BackendError(UNAVAILABLE) from exc
+        finally:
+            if not ok:
+                dest.unlink(missing_ok=True)

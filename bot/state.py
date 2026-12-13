@@ -24,10 +24,14 @@ class PendingConfirmations:
         self._items = {k: v for k, v in self._items.items() if now - v.created < CONFIRM_TTL_SECONDS}
         self._items[upload_id] = _Pending(user_id, now)
 
-    def take(self, upload_id: str, user_id: int) -> bool:
-        """True и удаление записи, если вопрос задавался именно этому пользователю и не устарел; иначе False."""
+    def peek(self, upload_id: str, user_id: int) -> bool:
+        """True, если вопрос задавался именно этому пользователю и не устарел. Запись не удаляется."""
         item = self._items.get(upload_id)
-        if item is None or item.user_id != user_id or time.monotonic() - item.created >= CONFIRM_TTL_SECONDS:
+        return item is not None and item.user_id == user_id and time.monotonic() - item.created < CONFIRM_TTL_SECONDS
+
+    def take(self, upload_id: str, user_id: int) -> bool:
+        """peek и удаление записи: True получает только один вызывающий (повторное нажатие даёт False)."""
+        if not self.peek(upload_id, user_id):
             return False
         del self._items[upload_id]
         return True

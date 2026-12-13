@@ -18,7 +18,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from . import texts
-from .api_client import BackendClient, BackendError
+from .api_client import RESULT_TOO_BIG, BackendClient, BackendError
 from .state import ChatGuard, PendingConfirmations
 
 logger = logging.getLogger("ascii_bot")
@@ -101,32 +101,54 @@ async def on_document(message: Message, bot: Bot, backend: BackendClient, pendin
     await _intake(message, bot, backend, pending, guard, doc.file_id, doc.file_size, suffix)
 
 
+async def _ack(query: CallbackQuery, text: str | None = None, alert: bool = False) -> None:
+    """Ответ на нажатие кнопки; устаревший callback-запрос Telegram не должен ломать обработку."""
+    try:
+        await query.answer(text, show_alert=alert)
+    except TelegramAPIError:
+        logger.info("Не удалось ответить на callback-запрос")
+
+
 @router.callback_query(F.data.startswith("gif:"))
 async def on_gif_confirmation(query: CallbackQuery, bot: Bot, backend: BackendClient, pending: PendingConfirmations,
                               guard: ChatGuard) -> None:
     try:
         _, answer, upload_id = (query.data or "").split(":", 2)
     except ValueError:
-        await query.answer()
+        await _ack(query)
         return
     status = query.message
     if not isinstance(status, Message) or answer not in ("y", "n"):
-        await query.answer(texts.CONFIRM_EXPIRED, show_alert=True)
+        await _ack(query, texts.CONFIRM_EXPIRED, alert=True)
         return
-    if not pending.take(upload_id, query.from_user.id):
-        await query.answer(texts.CONFIRM_EXPIRED, show_alert=True)
-        return
-    await query.answer()
+    user_id, chat_id = query.from_user.id, status.chat.id
+
     if answer == "n":
+        if not pending.take(user_id=user_id, upload_id=upload_id):
+            await _ack(query, texts.CONFIRM_EXPIRED, alert=True)
+            return
+        await _ack(query)
         await _say(status, texts.DECLINED)
         return
-    if not guard.acquire(status.chat.id):
-        await _say(status, texts.BUSY)
+
+    # Согласие. Три шага ниже выполняются без await между ними, поэтому в однопоточном event loop их не может
+    # прервать другое нажатие: подтверждение проверяется, затем занимается чат, и только потом подтверждение
+    # удаляется. Если чат занят, подтверждение остаётся, и пользователь может нажать кнопку ещё раз.
+    if not pending.peek(upload_id, user_id):
+        await _ack(query, texts.CONFIRM_EXPIRED, alert=True)
+        return
+    if not guard.acquire(chat_id):
+        await _ack(query, texts.BUSY, alert=True)
+        return
+    if not pending.take(upload_id, user_id):                 # недостижимо после peek; страховка
+        guard.release(chat_id)
+        await _ack(query, texts.CONFIRM_EXPIRED, alert=True)
         return
     try:
+        await _ack(query)
         await _run_job(status, backend, upload_id, confirm_truncate=True)
     finally:
-        guard.release(status.chat.id)
+        guard.release(chat_id)
 
 
 @router.message()
@@ -247,13 +269,11 @@ async def _deliver(status: Message, backend: BackendClient, job_id: str) -> None
     with tempfile.TemporaryDirectory(prefix="ascii_bot_") as tmp:
         dest = Path(tmp) / "result"
         try:
-            media_type = await backend.download_result(job_id, dest)
+            media_type = await backend.download_result(job_id, dest, max_bytes=TELEGRAM_UPLOAD_LIMIT)
         except BackendError as err:
             logger.warning("Не удалось скачать результат задачи %s: %s", job_id, err.code)
-            await _say(status, texts.backend_error_text(err.code))
-            return
-        if dest.stat().st_size > TELEGRAM_UPLOAD_LIMIT:
-            await _say(status, texts.RESULT_TOO_BIG)
+            await _say(status, texts.RESULT_TOO_BIG if err.code == RESULT_TOO_BIG
+                       else texts.backend_error_text(err.code))
             return
         try:
             if media_type == "video/mp4":
