@@ -109,18 +109,22 @@ def convert_frame(
 
 
 def plan_animation(
-    first: Image.Image, cfg: EngineConfig, max_pixels: int, log: Callable[[str], None] | None = None
+    first: Image.Image, cfg: EngineConfig, max_pixels: int, log: Callable[[str], None] | None = None,
+    fixed_density: bool = False,
 ) -> tuple[EngineConfig, GridLayout, GlyphSet, float]:
     """Параметры для всей анимации - один раз, по первому кадру.
 
     Возвращает конфигурацию с лимитом размера кадра для анимации, сетку, глифы и
     порог чёрного. Дальше они не меняются, поэтому масштаб символов и граница
     "чёрного" остаются постоянными и не мерцают от кадра к кадру.
+
+    fixed_density=True: плотность задаётся режимом (min_src_px_per_cell px исходника на символ,
+    потолок max_cols колонок), а не детальностью кадра - так планируются MP4 и GIF->MP4.
     """
     acfg = replace(cfg, max_output_pixels=max_pixels)
     font_file = resolve_font_path(acfg.font_path)
     stats = analyze(first, acfg)
-    grid, font_px, decision = plan_grid_explained(stats, acfg, font_file)
+    grid, font_px, decision = plan_grid_explained(stats, acfg, font_file, fixed_density)
     glyphs = build_glyph_set(font_file, font_px)
     if log:
         log(f"      исходный кадр {stats.width}x{stats.height}, детальность {stats.detail:.2f}, "

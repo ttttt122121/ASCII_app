@@ -14,11 +14,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 try:
     from aiogram.types import CallbackQuery, Message
+    from aiohttp.resolver import ThreadedResolver
+    from bot import __main__ as bot_main
     from bot import handlers
     from bot.api_client import BackendError
     from bot.state import ChatGuard, PendingConfirmations
 except ImportError:                      # aiogram не установлен
     handlers = None
+    bot_main = None
+    ThreadedResolver = None
 
 UID_A, UID_B = "a" * 32, "b" * 32
 USER, CHAT = 1, 100
@@ -195,7 +199,8 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_short_gif_runs_right_after_mode(self):
         status = await self.send(upload_info(UID_A, file_type="animation", format="gif",
                                              max_processing_seconds=5.0))
-        self.assertIn(handlers.texts.MODE_NOTE_ANIMATION.strip(), status.edit_text.call_args.args[0])
+        self.assertEqual(status.edit_text.call_args.args[0], handlers.texts.MODE_QUESTION)   # без оговорки про Standard
+        self.assertNotIn("всегда", status.edit_text.call_args.args[0])
         await self.choose(status, UID_A, "d")
         call = self.job_call()
         self.assertEqual((call["mode"], call["confirm_truncate"], call["animation"]), ("detailed", False, False))
@@ -222,7 +227,7 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_regular_video_is_not_treated_as_animation(self):
         status = await self.send(upload_info(UID_A, file_type="video", format="mp4", duration_seconds=25.0,
                                              has_audio=True))
-        self.assertNotIn(handlers.texts.MODE_NOTE_ANIMATION.strip(), status.edit_text.call_args.args[0])
+        self.assertEqual(status.edit_text.call_args.args[0], handlers.texts.MODE_QUESTION)
         await self.choose(status, UID_A, "d")
         call = self.job_call()
         self.assertEqual((call["mode"], call["confirm_truncate"], call["animation"]), ("detailed", False, False))
@@ -231,6 +236,18 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         status = await self.send(upload_info(UID_A, file_type="animation", format="gif"), animation=True)
         await self.choose(status, UID_A, "s")
         self.assertFalse(self.job_call()["animation"])               # настоящий GIF Backend обрабатывает сам
+
+
+@unittest.skipIf(handlers is None, "нужен aiogram (pip install aiogram)")
+class BotSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_telegram_http_session_uses_threaded_resolver(self):
+        """aiodns на этой машине не видит DNS-серверы. Бот обязан брать системный резолвер."""
+        session = bot_main.build_bot_session()
+        try:
+            client = await session.create_session()
+            self.assertIsInstance(client.connector._resolver, ThreadedResolver)
+        finally:
+            await session.close()
 
 
 if __name__ == "__main__":

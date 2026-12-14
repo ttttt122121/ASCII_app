@@ -73,11 +73,13 @@ class AnimationJobApiTests(unittest.TestCase):
         return self.client.post("/jobs", json={"upload_id": upload_id, **body})
 
     def test_short_mp4_as_animation(self):
-        resp = self.post_job(self.upload(self.short), animation=True, mode="detailed")
-        self.assertEqual(resp.status_code, 201, resp.text)
-        body = resp.json()
-        self.assertEqual((body["file_type"], body["format"], body["mode"], body["keep_audio"], body["confirm_truncate"]),
-                         ("animation", "mp4", "standard", None, False))
+        upload_id = self.upload(self.short)
+        for mode in ("standard", "detailed"):
+            resp = self.post_job(upload_id, animation=True, mode=mode)
+            self.assertEqual(resp.status_code, 201, resp.text)
+            body = resp.json()
+            self.assertEqual((body["file_type"], body["format"], body["mode"], body["keep_audio"],
+                              body["confirm_truncate"]), ("animation", "mp4", mode, None, False))
 
     def test_long_mp4_animation_requires_confirmation(self):
         upload_id = self.upload(self.long)
@@ -164,13 +166,17 @@ class ServiceAnimatedMp4Tests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.service = ConversionService(self.root, EngineConfig(font_path=FONT, workers=2))
 
-    def test_short_mp4_animation_is_silent_and_standard(self):
-        result = self.service.convert(self.short, "detailed", animation=True)
-        self.assertEqual((result.input_kind, result.mode), (InputKind.ANIMATED_MP4, "standard"))
-        self.assertTrue(result.output_path.name.endswith("_ascii_anim.mp4"))
-        streams, _ = probe(result.output_path)
-        self.assertNotIn("audio", streams)
-        self.assertFalse(result.metadata["truncated"])
+    def test_short_mp4_animation_is_silent_and_keeps_mode(self):
+        std = self.service.convert(self.short, "standard", animation=True)
+        det = self.service.convert(self.short, "detailed", animation=True)
+        self.assertEqual((std.input_kind, std.mode), (InputKind.ANIMATED_MP4, "standard"))
+        self.assertEqual((det.input_kind, det.mode), (InputKind.ANIMATED_MP4, "detailed"))
+        self.assertTrue(std.output_path.name.endswith("_ascii_anim.mp4"))
+        self.assertTrue(det.output_path.name.endswith("_ascii_detailed_anim.mp4"))
+        for result in (std, det):
+            streams, _ = probe(result.output_path)
+            self.assertNotIn("audio", streams)
+            self.assertFalse(result.metadata["truncated"])
 
     def test_long_mp4_animation_needs_confirmation_and_is_cut(self):
         with self.assertRaises(ConversionError) as ctx:

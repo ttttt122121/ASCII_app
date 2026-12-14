@@ -241,8 +241,7 @@ async def _intake(message: Message, bot: Bot, backend: BackendClient, pending: P
         pending.add(upload["upload_id"], message.from_user.id if message.from_user else chat_id,
                     animation=as_animation, needs_truncate=needs_truncate,
                     truncate_seconds=seconds if needs_truncate else None)
-        is_gif_like = as_animation or upload.get("file_type") == "animation"
-        await _say(status, texts.mode_question(is_gif_like), _mode_keyboard(upload["upload_id"]))
+        await _say(status, texts.MODE_QUESTION, _mode_keyboard(upload["upload_id"]))
     except Exception:
         logger.exception("Непредвиденная ошибка обработки файла")
         try:

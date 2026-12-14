@@ -831,7 +831,7 @@ def _video_to_mp4(info: VideoInfo, cfg: EngineConfig, tmp: Path, keep_audio: boo
         frames = dec.frames()
         first = _first_frame(frames)
         log("[1/2] Планирование сетки по первому кадру")
-        acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels, log)
+        acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels, log, fixed_density=True)
 
         log("[2/2] Обработка кадров")
         progress = _Progress(cap or info.frames, log, "кадры")
@@ -881,7 +881,8 @@ def _video_to_gif(info: VideoInfo, cfg: EngineConfig, tmp: Path, log: Log) -> No
 
 def convert_gif_to_mp4(path: Path, cfg: EngineConfig | None = None, log: Log = print,
                        confirm: Callable[[GifPlan], bool] | None = None) -> Path:
-    """GIF -> MP4-анимация: H.264 без звука, "<имя>_ascii_anim.mp4", стандартная детализация,
+    """GIF -> MP4-анимация: H.264 без звука, "<имя>_ascii_anim.mp4" (в Detailed - "<имя>_ascii_detailed_anim.mp4"),
+    режим детализации берётся из cfg (плотность 4 / 2 px исходника на символ, потолок 480 / 720 колонок),
     длительность не больше cfg.gif_max_seconds.
 
     MP4 пишется с постоянной частотой: шаг - наибольший общий делитель задержек кадров, каждый кадр
@@ -891,7 +892,7 @@ def convert_gif_to_mp4(path: Path, cfg: EngineConfig | None = None, log: Log = p
     confirm(plan) вызывается до начала обработки и только если источник заметно длиннее лимита;
     False отменяет конвертацию (ConversionCancelled, файлы не создаются).
     """
-    cfg = config_for_mode(STANDARD, cfg or EngineConfig())
+    cfg = cfg or EngineConfig()
     path = Path(path).resolve()
     t0 = time.perf_counter()
     log("Обнаружен формат: анимированный GIF")
@@ -929,7 +930,8 @@ def convert_gif_to_mp4(path: Path, cfg: EngineConfig | None = None, log: Log = p
                     f"{m} кадров из {n}")
 
             log("[1/2] Планирование сетки по первому кадру")
-            acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels, log)
+            acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels, log,
+                                                           fixed_density=True)
 
             def frames() -> Iterator[tuple[Image.Image, int]]:
                 for i in range(m):
@@ -966,9 +968,13 @@ def convert_video(info: VideoInfo, cfg: EngineConfig | None = None, to_gif: bool
                   confirm: Callable[[GifPlan], bool] | None = None, animation: bool = False) -> Path:
     """MP4 -> MP4, GIF или MP4-анимация.
 
-    to_gif=True: настоящий GIF. animation=True (режим GIF-анимации): MP4 H.264 без звука, имя
-    "<имя>_ascii_anim.mp4". Оба режима - всегда стандартная детализация и длительность не больше
-    cfg.gif_max_seconds; keep_audio в них игнорируется.
+    to_gif=True: настоящий GIF (всегда стандартная детализация, прежний путь). animation=True (режим
+    GIF-анимации): MP4 H.264 без звука, имя "<имя>_ascii_anim.mp4" (Detailed - "_ascii_detailed_anim.mp4"),
+    режим детализации берётся из cfg. Оба режима - длительность не больше cfg.gif_max_seconds;
+    keep_audio в них игнорируется.
+
+    MP4 (обычный и анимация) планируется по фиксированной плотности режима: 4 / 2 px исходника на символ,
+    потолок 480 / 720 колонок; сетка выбирается по первому кадру и не меняется.
 
     confirm(plan) вызывается до начала обработки и только если видео заметно длиннее лимита;
     False отменяет конвертацию (ConversionCancelled, файлы не создаются).
@@ -976,8 +982,9 @@ def convert_video(info: VideoInfo, cfg: EngineConfig | None = None, to_gif: bool
     cfg = cfg or EngineConfig()
     if animation and to_gif:
         raise ValueError("animation и to_gif нельзя использовать вместе.")
+    if to_gif:
+        cfg = config_for_mode(STANDARD, cfg)                       # настоящий GIF: прежний путь, только Standard
     if to_gif or animation:
-        cfg = config_for_mode(STANDARD, cfg)                       # анимация не использует детализированный режим
         plan = _gif_plan(info.duration, cfg)
         if plan.truncated and confirm is not None and not confirm(plan):
             raise ConversionCancelled("Конвертация отменена.")

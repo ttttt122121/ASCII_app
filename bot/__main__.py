@@ -6,6 +6,8 @@ import logging
 import sys
 
 from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiohttp.resolver import ThreadedResolver
 
 from .api_client import BackendClient
 from .config import BotConfigError, BotSettings
@@ -13,6 +15,20 @@ from .handlers import router
 from .state import ChatGuard, PendingConfirmations
 
 logger = logging.getLogger("ascii_bot")
+
+
+def build_bot_session() -> AiohttpSession:
+    """HTTP-сессия Telegram с системным DNS-резолвером.
+
+    aiohttp при установленном aiodns выбирает AsyncResolver, который на этой машине
+    не может связаться с DNS-серверами (`aiodns.error.DNSError: Could not contact DNS
+    servers`). ThreadedResolver использует системный getaddrinfo и работает так же, как
+    обычный nslookup/Test-NetConnection. Резолвер задаётся до первого запроса: aiogram
+    создаёт TCPConnector из `_connector_init` лениво, при первом обращении к Telegram.
+    """
+    session = AiohttpSession()
+    session._connector_init["resolver"] = ThreadedResolver()
+    return session
 
 
 async def main() -> int:
@@ -24,7 +40,7 @@ async def main() -> int:
         return 1
 
     backend = BackendClient(settings.api_base_url)
-    bot = Bot(token=settings.token)
+    bot = Bot(token=settings.token, session=build_bot_session())
     dispatcher = Dispatcher(backend=backend, pending=PendingConfirmations(), guard=ChatGuard())
     dispatcher.include_router(router)
     try:

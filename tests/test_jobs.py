@@ -112,9 +112,10 @@ class JobApiTests(unittest.TestCase):
             self.assertEqual(body["mode"], "detailed")
         self.assertEqual(body["file_type"], "image")      # статичный GIF - обычное изображение
 
-    def test_animated_gif_is_forced_to_standard(self):
-        body = self.post_job(self.upload(self.anim_gif), mode="detailed").json()
-        self.assertEqual((body["file_type"], body["mode"], body["keep_audio"]), ("animation", "standard", None))
+    def test_animated_gif_keeps_requested_mode(self):
+        for mode in ("standard", "detailed"):
+            body = self.post_job(self.upload(self.anim_gif), mode=mode).json()
+            self.assertEqual((body["file_type"], body["mode"], body["keep_audio"]), ("animation", mode, None))
 
     def test_long_gif_requires_confirmation(self):
         upload_id = self.upload(self.long_gif)

@@ -13,7 +13,6 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.requests import ClientDisconnect
 
-from engine.config import STANDARD
 from engine.media import GIF_WARN_TOLERANCE
 
 from . import uploads
@@ -150,10 +149,11 @@ async def create_job(body: JobCreateRequest, request: Request):
     """Создаёт задачу конвертации для ранее загруженного файла со статусом `queued`.
 
     Конвертация не запускается. Файл повторно проверяется теми же правилами, что и при загрузке.
-    Анимированный GIF всегда обрабатывается в режиме `standard` (как в движке), `keep_audio` хранится только для MP4.
+    Выбранный `mode` действует для всех типов файлов, включая анимированный GIF и MP4-анимацию;
+    `keep_audio` хранится только для MP4.
 
     `animation=true` для MP4 (так Telegram передаёт GIF-анимации) включает правила GIF: задача получает
-    `file_type=animation` (формат остаётся `mp4`), режим `standard`, без звука, не больше 5 секунд; если видео
+    `file_type=animation` (формат остаётся `mp4`), выбранный режим, без звука, не больше 5 секунд; если видео
     длиннее, нужен `confirm_truncate=true`. Для остальных файлов (в том числе обычного видео без этого флага
     и настоящего GIF) `animation` игнорируется.
     """
@@ -187,7 +187,7 @@ async def create_job(body: JobCreateRequest, request: Request):
     try:
         job = await asyncio.to_thread(
             state.job_store.create, upload_id=body.upload_id, file_type=info.file_type, format=info.format,
-            mode=STANDARD if info.file_type == "animation" else body.mode,
+            mode=body.mode,
             keep_audio=body.keep_audio if info.file_type == "video" else None,
             confirm_truncate=info.requires_confirmation)
     except Exception:

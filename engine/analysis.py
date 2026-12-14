@@ -77,18 +77,26 @@ class GridDecision:
         return self.font_px != self.font_initial or self.cols_final != self.cols_initial
 
 
-def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path) -> tuple[GridLayout, int, GridDecision]:
+def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
+                        fixed_density: bool = False) -> tuple[GridLayout, int, GridDecision]:
     """Подбирает число символов в сетке и размер шрифта в PNG и объясняет выбор.
 
     Число символов зависит от детальности и разрешения оригинала. Размер шрифта
     выбирается отдельно: он определяет только чёткость символов в PNG и размер
     файла и не добавляет деталей.
+
+    fixed_density=True (MP4 и GIF-анимации): детальность кадра не учитывается, колонок ровно
+    столько, сколько даёт целевая плотность режима - ширина кадра // min_src_px_per_cell
+    (Standard 4 px на символ, Detailed 2 px), - но не больше cfg.max_cols (480 / 720). Для фотографий
+    не используется: по умолчанию расчёт прежний.
     """
-    detail_cols = round(cfg.min_cols + stats.detail * (cfg.max_cols - cfg.min_cols))
+    detail_cols = cfg.max_cols if fixed_density else round(cfg.min_cols + stats.detail * (cfg.max_cols - cfg.min_cols))
     src_cap = stats.width // cfg.min_src_px_per_cell
     cols = int(max(8, min(detail_cols, src_cap, cfg.max_cols)))
 
     limits = {"детальность": detail_cols, "разрешение оригинала": src_cap, "максимум колонок": cfg.max_cols}
+    if fixed_density:
+        del limits["детальность"]                 # при фиксированной плотности детальность не участвует
     lowest = min(limits.values())
     limiter = "минимум 8 колонок" if lowest < 8 else " и ".join(k for k, v in limits.items() if v == lowest)
     cols_initial = cols

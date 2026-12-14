@@ -33,11 +33,6 @@ MODE_QUESTION = (
     "• Detailed — больше деталей, дольше обработка.\n"
     "Выбор действует только для этого файла."
 )
-MODE_NOTE_ANIMATION = "\n\nGIF и анимации всегда обрабатываются в режиме Standard."
-
-
-def mode_question(animation: bool) -> str:
-    return MODE_QUESTION + (MODE_NOTE_ANIMATION if animation else "")
 
 
 def confirm_question(seconds: float) -> str:

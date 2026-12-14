@@ -186,11 +186,17 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(res.metadata["max_seconds"], 5.0)
         self.assertFalse(res.metadata["audio"])
 
-    def test_animated_gif_ignores_detailed_and_uses_standard(self):
-        res = self.service().convert(self.anim_gif, mode="detailed")
-        self.assertEqual(res.mode, "standard")
-        self.assertEqual(res.output_path.name, "anim_ascii_anim.mp4")           # без суффикса _detailed
-        self.assertNotIn("detailed", res.output_path.name)
+    def test_animated_gif_supports_both_modes(self):
+        std_log, det_log = [], []
+        std = ConversionService(self.root, EngineConfig(font_path=FONT, workers=2), std_log.append) \
+            .convert(self.anim_gif, mode="standard")
+        det = ConversionService(self.root, EngineConfig(font_path=FONT, workers=2), det_log.append) \
+            .convert(self.anim_gif, mode="detailed")
+        self.assertEqual((std.mode, det.mode), ("standard", "detailed"))
+        self.assertEqual(std.output_path.name, "anim_ascii_anim.mp4")
+        self.assertEqual(det.output_path.name, "anim_ascii_detailed_anim.mp4")
+        self.assertEqual(grid_cols(std_log), 64 // 4)                            # 16 колонок
+        self.assertEqual(grid_cols(det_log), 64 // 2)                            # 32 колонки
 
     def test_mp4_routes_to_mp4_standard_detailed_and_audio_switch(self):
         std_log, det_log = [], []

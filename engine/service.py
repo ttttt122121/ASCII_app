@@ -112,13 +112,14 @@ class ConversionService:
                 animation: bool = False) -> ConversionResult:
         """Конвертирует файл.
 
-        mode              - "standard" или "detailed" (анимированный GIF всегда обрабатывается в standard).
+        mode              - "standard" или "detailed"; действует для фото, MP4 и GIF-анимаций (плотность
+                            4 / 2 px исходника на символ, потолок 480 / 720 колонок).
         keep_audio        - только для MP4: сохранить (True) или удалить (False) звук.
         allow_truncation  - только для анимированного GIF длиннее лимита: True разрешает обработать
                             первые gif_max_seconds секунд; иначе ConversionError("truncation_required").
         job_id            - необязательный идентификатор задачи: одно имя каталога без '/', '\\', '..'
                             и без абсолютных путей (по умолчанию случайный uuid4); каталог должен быть новым.
-        animation         - только для MP4: обработать как GIF-анимацию (standard, без звука, не больше
+        animation         - только для MP4: обработать как GIF-анимацию (выбранный режим, без звука, не больше
                             gif_max_seconds, подтверждение обрезки через allow_truncation). Для остальных
                             файлов и обычного видео (по умолчанию) не учитывается.
         """
@@ -138,9 +139,6 @@ class ConversionService:
         else:
             raise ConversionError("unsupported_format", f"Неподдерживаемый формат файла: {suffix or '(без расширения)'}. "
                                   "Допустимо: JPG, JPEG, PNG, WEBP, GIF, MP4.", {"suffix": suffix})
-        if kind in (InputKind.ANIMATED_GIF, InputKind.ANIMATED_MP4) and mode != STANDARD:
-            mode = STANDARD                                  # GIF-анимация всегда в стандартном режиме
-
         job_id = job_id or uuid.uuid4().hex
         if not _valid_job_id(job_id):
             raise ConversionError("invalid_job_id",
@@ -214,7 +212,8 @@ class ConversionService:
         return out, ResultType.MP4, meta
 
     def _animated_mp4(self, path: Path, cfg: EngineConfig, allow_truncation: bool) -> tuple[Path, ResultType, dict]:
-        """MP4 как GIF-анимация: convert_video(animation=True) - H.264 без звука, не больше gif_max_seconds."""
+        """MP4 как GIF-анимация: convert_video(animation=True) - H.264 без звука, не больше gif_max_seconds,
+        режим детализации берётся из cfg."""
         info = probe_video(path)
         if info.duration > MAX_VIDEO_SECONDS:                # входной MP4 по-прежнему не длиннее 30 секунд
             raise ConversionError("video_too_long",
