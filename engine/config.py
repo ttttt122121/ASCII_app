@@ -76,9 +76,10 @@ class EngineConfig:
     min_cols: int = 120
     max_cols: int = 480
     min_src_px_per_cell: int = 4      # не меньше стольких пикселей оригинала на ячейку по ширине
+    photo_cols: int = 150             # фотографии: постоянное число колонок независимо от разрешения оригинала
 
     # --- размер символов в PNG (не влияет на число символов в сетке) ---
-    min_font_px: int = 16
+    min_font_px: int = 16             # у фотографий это постоянный размер шрифта (Consolas Bold 16 px, ячейка 9x19)
     max_font_px: int = 36
     hard_min_font_px: int = 12        # нижняя граница при превышении лимита мегапикселей
     max_output_pixels: int = 50_000_000
@@ -149,6 +150,7 @@ DETAIL_PRESETS: dict[str, dict] = {
         "min_cols": 180,
         "max_cols": 720,
         "min_src_px_per_cell": 2,
+        "photo_cols": 301,
         "anim_mp4_max_pixels": 8_294_400,
         "anim_gif_max_pixels": 5_000_000,
         "gif_stream_writer": True,

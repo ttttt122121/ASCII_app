@@ -71,6 +71,7 @@ class GridDecision:
     font_px: int
     cols_final: int
     pixel_limit: int      # лимит размера кадра, пикселей
+    photo_grid: bool = False   # постоянная сетка фотографии (detail_cols - это cfg.photo_cols)
 
     @property
     def pixel_limit_applied(self) -> bool:
@@ -78,7 +79,7 @@ class GridDecision:
 
 
 def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
-                        fixed_density: bool = False) -> tuple[GridLayout, int, GridDecision]:
+                        fixed_density: bool = False, photo_grid: bool = False) -> tuple[GridLayout, int, GridDecision]:
     """Подбирает число символов в сетке и размер шрифта в PNG и объясняет выбор.
 
     Число символов зависит от детальности и разрешения оригинала. Размер шрифта
@@ -87,28 +88,46 @@ def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
 
     fixed_density=True (MP4 и GIF-анимации): детальность кадра не учитывается, колонок ровно
     столько, сколько даёт целевая плотность режима - ширина кадра // min_src_px_per_cell
-    (Standard 4 px на символ, Detailed 2 px), - но не больше cfg.max_cols (480 / 720). Для фотографий
-    не используется: по умолчанию расчёт прежний.
-    """
-    detail_cols = cfg.max_cols if fixed_density else round(cfg.min_cols + stats.detail * (cfg.max_cols - cfg.min_cols))
-    src_cap = stats.width // cfg.min_src_px_per_cell
-    cols = int(max(8, min(detail_cols, src_cap, cfg.max_cols)))
+    (Standard 4 px на символ, Detailed 2 px), - но не больше cfg.max_cols (480 / 720).
 
-    limits = {"детальность": detail_cols, "разрешение оригинала": src_cap, "максимум колонок": cfg.max_cols}
-    if fixed_density:
-        del limits["детальность"]                 # при фиксированной плотности детальность не участвует
+    photo_grid=True (фотографии): постоянная сетка независимо от разрешения оригинала - cfg.photo_cols
+    колонок (Standard 150, Detailed 301) и постоянный шрифт cfg.min_font_px (Consolas Bold 16 px, ячейка
+    9x19), строки пропорциональны оригиналу. Детальность и ширина оригинала на число колонок и размер
+    шрифта не влияют. Лимит размера кадра (max_output_pixels) по-прежнему соблюдается: при его превышении
+    шрифт уменьшается до hard_min_font_px, затем число колонок.
+
+    По умолчанию (оба флага выключены) расчёт прежний, по детальности: так планируется настоящий GIF.
+    """
+    if photo_grid:
+        detail_cols = cfg.photo_cols
+    elif fixed_density:
+        detail_cols = cfg.max_cols
+    else:
+        detail_cols = round(cfg.min_cols + stats.detail * (cfg.max_cols - cfg.min_cols))
+    src_cap = stats.width // cfg.min_src_px_per_cell
+    if photo_grid:
+        cols = int(max(8, min(detail_cols, cfg.max_cols)))        # разрешение оригинала не ограничивает
+        limits = {"постоянная сетка фото": detail_cols, "максимум колонок": cfg.max_cols}
+    else:
+        cols = int(max(8, min(detail_cols, src_cap, cfg.max_cols)))
+        limits = {"детальность": detail_cols, "разрешение оригинала": src_cap, "максимум колонок": cfg.max_cols}
+        if fixed_density:
+            del limits["детальность"]             # при фиксированной плотности детальность не участвует
     lowest = min(limits.values())
     limiter = "минимум 8 колонок" if lowest < 8 else " и ".join(k for k, v in limits.items() if v == lowest)
     cols_initial = cols
     font_initial: int | None = None
 
     while True:
-        # наименьший шрифт, при котором PNG не уже оригинала
-        font_px = cfg.max_font_px
-        for px in range(cfg.min_font_px, cfg.max_font_px + 1):
-            if measure_cell(font_file, px)[0] * cols >= stats.width:
-                font_px = px
-                break
+        if photo_grid:
+            font_px = cfg.min_font_px                 # постоянный шрифт: не растёт с разрешением оригинала
+        else:
+            # наименьший шрифт, при котором PNG не уже оригинала
+            font_px = cfg.max_font_px
+            for px in range(cfg.min_font_px, cfg.max_font_px + 1):
+                if measure_cell(font_file, px)[0] * cols >= stats.width:
+                    font_px = px
+                    break
         if font_initial is None:
             font_initial = font_px
         # при превышении лимита сначала уменьшаем шрифт, потом число символов
@@ -119,7 +138,7 @@ def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
             font_px -= 1
         if grid.out_pixels <= cfg.max_output_pixels or cols <= 8:
             decision = GridDecision(detail_cols, src_cap, cfg.max_cols, cols_initial, limiter,
-                                    font_initial, font_px, cols, cfg.max_output_pixels)
+                                    font_initial, font_px, cols, cfg.max_output_pixels, photo_grid)
             return grid, font_px, decision
         cols = max(8, int(cols * 0.95))
 

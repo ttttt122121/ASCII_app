@@ -54,12 +54,14 @@ def write_glyph_stats(path: Path, counts: dict[str, int], glyphs: GlyphSet) -> N
 
 def describe_plan(cfg: EngineConfig, grid: GridLayout, d: GridDecision) -> list[str]:
     """Строки лога: режим и почему сетка получилась именно такой."""
-    lines = [
-        f"      режим: {MODE_LABELS.get(cfg.detail_mode, cfg.detail_mode)}",
-        f"      колонки: по детальности {d.detail_cols}, по разрешению оригинала {d.src_cap} "
-        f"(не меньше {cfg.min_src_px_per_cell} px на символ), максимум {d.max_cols} "
-        f"-> {d.cols_initial} (ограничило: {d.limiter})",
-    ]
+    lines = [f"      режим: {MODE_LABELS.get(cfg.detail_mode, cfg.detail_mode)}"]
+    if d.photo_grid:
+        lines.append(f"      колонки: постоянная сетка фото {d.detail_cols}, максимум {d.max_cols} "
+                     f"-> {d.cols_initial} (ограничило: {d.limiter}); шрифт {cfg.min_font_px} px")
+    else:
+        lines.append(f"      колонки: по детальности {d.detail_cols}, по разрешению оригинала {d.src_cap} "
+                     f"(не меньше {cfg.min_src_px_per_cell} px на символ), максимум {d.max_cols} "
+                     f"-> {d.cols_initial} (ограничило: {d.limiter})")
     if d.pixel_limit_applied:
         lines.append(f"      лимит размера кадра {d.pixel_limit / 1e6:.1f} МП: шрифт {d.font_initial} -> {d.font_px} px, "
                      f"колонок {d.cols_initial} -> {d.cols_final}")
@@ -157,7 +159,7 @@ def run(input_path: Path, cfg: EngineConfig | None = None, log: Callable[[str], 
         f"порог чёрного {stats.black_threshold:.0f}/255")
 
     log("[2/6] Планирование сетки и подготовка глифов")
-    grid, font_px, decision = plan_grid_explained(stats, cfg, font_file)
+    grid, font_px, decision = plan_grid_explained(stats, cfg, font_file, photo_grid=True)
     glyphs = build_glyph_set(font_file, font_px)
     for line in describe_plan(cfg, grid, decision):
         log(line)

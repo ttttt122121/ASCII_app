@@ -166,8 +166,8 @@ class DensityPlanningTests(unittest.TestCase):
             if grid.cols < target:
                 self.assertTrue(any(f"колонок {target} -> {grid.cols}" in line for line in log), "\n".join(log))
 
-    def test_default_planning_is_photo_planning(self):
-        # fixed_density по умолчанию выключен: фото и обычный вызов считаются по-прежнему
+    def test_default_planning_is_detail_planning(self):
+        # fixed_density и photo_grid по умолчанию выключены: обычный вызов (настоящий GIF) считается по-прежнему
         for mode in (STANDARD, DETAILED):
             for d in (0.0, 0.25, 0.5, 1.0):
                 cfg = make_cfg(mode, max_output_pixels=50_000_000)
@@ -205,8 +205,8 @@ class DensityPlanningTests(unittest.TestCase):
                     pipeline.run(photo, make_cfg(mode, photo.parent / mode), log=lambda m: None)
         self.assertEqual(len(calls), 2)
         for args, kwargs in calls:
-            self.assertEqual(len(args), 3)                  # (stats, cfg, font): без fixed_density
-            self.assertNotIn("fixed_density", kwargs)
+            self.assertEqual(len(args), 3)                  # (stats, cfg, font)
+            self.assertEqual(kwargs, {"photo_grid": True})  # фото: постоянная сетка, без fixed_density
 
 
 # ------------------------------------------------------------------ MP4 и GIF -> MP4 (нужны ffmpeg и шрифт)
@@ -415,11 +415,9 @@ class UnifiedCeilingTests(unittest.TestCase):
                 self.assertLessEqual(grid.cols, CEILING[mode], (mode, w))
                 self.assert_proportions(grid, w, h)
             self.assertGreater(grids[DETAILED].cols, grids[STANDARD].cols, w)       # режимы остаются разными
-        for w, _ in self.HIGH:                                                      # выше потолка плотность не растёт
-            self.assertEqual(capture_photo_grid(self.photos[w], STANDARD).cols, 480)
-            self.assertEqual(capture_photo_grid(self.photos[w], DETAILED).cols, 720)
-        self.assertEqual(capture_photo_grid(self.photos[603], STANDARD).cols, 150)  # эталон
-        self.assertEqual(capture_photo_grid(self.photos[603], DETAILED).cols, 301)
+        for w in (603, 1920, 3840):                                                 # фото: постоянная сетка 150 / 301
+            self.assertEqual(capture_photo_grid(self.photos[w], STANDARD).cols, 150, w)
+            self.assertEqual(capture_photo_grid(self.photos[w], DETAILED).cols, 301, w)
 
     def test_mp4_paths_respect_ceiling_and_frame_limit(self):
         for w, h in self.HIGH:
