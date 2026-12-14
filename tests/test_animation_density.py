@@ -334,5 +334,134 @@ class AnimationDensityIntegrationTests(unittest.TestCase):
         self.assertEqual(grid_cols(logs[DETAILED]), grid_cols(logs[STANDARD]))
 
 
+# ------------------------------------------------------------------ единый потолок на всех путях
+
+
+class StopPlanning(Exception):
+    """Планирование сетки выполнено и записано; дальше (рендер, кодирование) выполнять не нужно."""
+
+
+def capture_photo_grid(path: Path, mode: str):
+    """Сетка, которую планировщик выбирает для фото (pipeline.run), без отрисовки."""
+    seen = []
+    real = pipeline.plan_grid_explained
+
+    def spy(*args, **kwargs):
+        result = real(*args, **kwargs)
+        seen.append(result[0])
+        raise StopPlanning
+
+    with mock.patch.object(pipeline, "plan_grid_explained", spy):
+        with unittest.TestCase().assertRaises(StopPlanning):
+            pipeline.run(path, make_cfg(mode, path.parent / "вывод"), log=lambda m: None)
+    return seen[0]
+
+
+def capture_media_grid(call, cfg_holder: list):
+    """Сетка, которую media планирует для видео/GIF (media.plan_animation), без отрисовки."""
+    seen = []
+    real = media.plan_animation
+
+    def spy(*args, **kwargs):
+        result = real(*args, **kwargs)
+        seen.append(result)
+        raise StopPlanning
+
+    with mock.patch.object(media, "plan_animation", spy):
+        with unittest.TestCase().assertRaises(StopPlanning):
+            call()
+    cfg_holder.append(seen[0][0])
+    return seen[0][1]
+
+
+@unittest.skipUnless(CAN_RUN, "нужны ffmpeg, ffprobe и шрифт")
+class UnifiedCeilingTests(unittest.TestCase):
+    """Потолок 480 / 720 колонок действует одинаково: фото, MP4, MP4-анимация, GIF -> MP4, настоящий GIF."""
+
+    HIGH = ((1920, 1080), (3840, 2160))
+
+    @classmethod
+    def setUpClass(cls):
+        import numpy as np
+        cls.tmp = Path(tempfile.mkdtemp(prefix="потолок "))
+        rng = np.random.default_rng(5)
+        cls.photos, cls.videos, cls.gifs = {}, {}, {}
+        for w, h in ((603, 450),) + cls.HIGH:
+            photo = cls.tmp / f"фото{w}.png"                 # шум: детальность максимальная, ограничивает только потолок
+            Image.fromarray(rng.integers(0, 255, (h, w, 3), dtype=np.uint8)).save(photo)
+            cls.photos[w] = photo
+        for w, h in cls.HIGH:
+            video = cls.tmp / f"видео{w}.mp4"
+            ff("-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate=2:duration=1", "-c:v", "libx264",
+               "-pix_fmt", "yuv420p", str(video))
+            cls.videos[w] = video
+            gif = cls.tmp / f"гиф{w}.gif"
+            frames = [Image.fromarray(rng.integers(0, 255, (h, w, 3), dtype=np.uint8)) for _ in range(2)]
+            frames[0].save(gif, save_all=True, append_images=frames[1:], duration=100, loop=0)
+            cls.gifs[w] = gif
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def assert_proportions(self, grid, w, h):
+        rows = max(1, round(grid.cols * grid.cell_w * h / (w * grid.cell_h)))
+        self.assertEqual(grid.rows, rows, (w, h, grid.cols))               # прежнее правило числа строк
+
+    def test_photos_respect_ceiling_and_keep_proportions(self):
+        for w, h in ((603, 450),) + self.HIGH:
+            grids = {mode: capture_photo_grid(self.photos[w], mode) for mode in (STANDARD, DETAILED)}
+            for mode, grid in grids.items():
+                self.assertLessEqual(grid.cols, CEILING[mode], (mode, w))
+                self.assert_proportions(grid, w, h)
+            self.assertGreater(grids[DETAILED].cols, grids[STANDARD].cols, w)       # режимы остаются разными
+        for w, _ in self.HIGH:                                                      # выше потолка плотность не растёт
+            self.assertEqual(capture_photo_grid(self.photos[w], STANDARD).cols, 480)
+            self.assertEqual(capture_photo_grid(self.photos[w], DETAILED).cols, 720)
+        self.assertEqual(capture_photo_grid(self.photos[603], STANDARD).cols, 150)  # эталон
+        self.assertEqual(capture_photo_grid(self.photos[603], DETAILED).cols, 301)
+
+    def test_mp4_paths_respect_ceiling_and_frame_limit(self):
+        for w, h in self.HIGH:
+            for animation in (False, True):
+                for mode in (STANDARD, DETAILED):
+                    holder: list = []
+                    cfg = make_cfg(mode, self.tmp / "вывод-видео")
+                    info = media.probe_video(self.videos[w])
+                    grid = capture_media_grid(
+                        lambda: media.convert_video(info, cfg, animation=animation, log=lambda m: None), holder)
+                    case = (mode, w, animation)
+                    self.assertLessEqual(grid.cols, CEILING[mode], case)
+                    self.assertLessEqual(grid.out_pixels, cfg.anim_mp4_max_pixels, case)   # лимит кадра работает
+                    self.assert_proportions(grid, w, h)
+
+    def test_gif_to_mp4_respects_ceiling_and_frame_limit(self):
+        for w, h in self.HIGH:
+            for mode in (STANDARD, DETAILED):
+                holder: list = []
+                cfg = make_cfg(mode, self.tmp / "вывод-гиф")
+                grid = capture_media_grid(lambda: media.convert_gif_to_mp4(self.gifs[w], cfg, lambda m: None), holder)
+                self.assertLessEqual(grid.cols, CEILING[mode], (mode, w))
+                self.assertLessEqual(grid.out_pixels, cfg.anim_mp4_max_pixels, (mode, w))
+                self.assert_proportions(grid, w, h)
+
+    def test_real_gif_output_respects_ceiling(self):
+        for w, h in self.HIGH:
+            for mode in (STANDARD, DETAILED):
+                holder: list = []
+                cfg = make_cfg(mode, self.tmp / "вывод-реальный-гиф")
+                info = media.probe_video(self.videos[w])
+                grid = capture_media_grid(lambda: media.convert_video(info, cfg, to_gif=True, log=lambda m: None), holder)
+                self.assertLessEqual(grid.cols, CEILING[STANDARD], (mode, w))      # настоящий GIF - всегда Standard
+                self.assertLessEqual(grid.out_pixels, config_for_mode(STANDARD).anim_gif_max_pixels)
+                self.assert_proportions(grid, w, h)
+
+    def test_performance_limits_are_not_changed(self):
+        self.assertEqual(config_for_mode(STANDARD).anim_mp4_max_pixels, 2_100_000)
+        self.assertEqual(config_for_mode(DETAILED).anim_mp4_max_pixels, 8_294_400)
+        self.assertEqual(config_for_mode(STANDARD).max_output_pixels, 50_000_000)
+        self.assertEqual((config_for_mode(STANDARD).max_cols, config_for_mode(DETAILED).max_cols), (480, 720))
+
+
 if __name__ == "__main__":
     unittest.main()
