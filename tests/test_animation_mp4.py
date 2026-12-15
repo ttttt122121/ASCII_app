@@ -103,7 +103,7 @@ class AnimationMp4Tests(unittest.TestCase):
         self.assertAlmostEqual(duration, 5.0, places=2)
         self.assertEqual(int(streams["video"]["width"]) % 2, 0)
         # стандартная детализация: 4 px исходника на символ (320 // 4), суффикса _detailed нет
-        self.assertEqual(cols(log), 80)
+        self.assertEqual(cols(log), 75)
         self.assertFalse(any("_detailed" in p.name for p in (self.tmp / "анимация-длинная").iterdir()))
         # прямая обработка исходника, без промежуточного MP4: один декодер (с лимитом) и один кодировщик
         decoders = [c for c in commands if "pipe:1" in c]
@@ -118,7 +118,7 @@ class AnimationMp4Tests(unittest.TestCase):
         out = self.animate(self.long, "анимация-детализированная", DETAILED,
                            confirm=lambda p: True, log=log.append)
         self.assertEqual(out.name, "длинное видео_ascii_detailed_anim.mp4")
-        self.assertEqual(cols(log), 160)                                      # 2 px исходника на символ (320 // 2)
+        self.assertEqual(cols(log), 150)                                      # постоянная сетка Detailed
         streams, duration = probe(out)
         self.assertEqual((streams["video"]["codec_name"], streams["video"]["nb_frames"]), ("h264", "75"))
         self.assertNotIn("audio", streams)

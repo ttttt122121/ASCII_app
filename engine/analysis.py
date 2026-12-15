@@ -71,7 +71,7 @@ class GridDecision:
     font_px: int
     cols_final: int
     pixel_limit: int      # лимит размера кадра, пикселей
-    photo_grid: bool = False   # постоянная сетка фотографии (detail_cols - это cfg.photo_cols)
+    photo_grid: bool = False   # постоянная сетка фото или видео (detail_cols - это cfg.photo_cols)
 
     @property
     def pixel_limit_applied(self) -> bool:
@@ -86,9 +86,12 @@ def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
     выбирается отдельно: он определяет только чёткость символов в PNG и размер
     файла и не добавляет деталей.
 
-    fixed_density=True (MP4 и GIF-анимации): детальность кадра не учитывается, колонок ровно
-    столько, сколько даёт целевая плотность режима - ширина кадра // min_src_px_per_cell
-    (Standard 4 px на символ, Detailed 2 px), - но не больше cfg.max_cols (480 / 720).
+    fixed_density=True (MP4 и GIF->MP4): та же постоянная сетка, что у фотографий, - cfg.photo_cols колонок
+    (Standard 75, Detailed 150) и постоянный шрифт cfg.min_font_px (16 px) независимо от разрешения кадра;
+    детальность кадра не учитывается, строки пропорциональны кадру. Ограничение по оригиналу -
+    ширина кадра // min_src_px_per_cell (Standard 4 px на символ, Detailed 2 px): у кадров не уже
+    300 px колонок ровно 75 / 150, а у более узких сетка уменьшается пропорционально ширине, сохраняя
+    соотношение 2:1, так что Detailed всегда плотнее Standard. Лимит размера кадра работает как у фото.
 
     photo_grid=True (фотографии): постоянная сетка независимо от разрешения оригинала - cfg.photo_cols
     колонок (Standard 75, Detailed 150) и постоянный шрифт cfg.min_font_px (Consolas Bold 16 px, ячейка
@@ -100,10 +103,9 @@ def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
 
     По умолчанию (оба флага выключены) расчёт прежний, по детальности: так планируется настоящий GIF.
     """
-    if photo_grid:
+    fixed_grid = photo_grid or fixed_density                      # постоянная сетка: фото и видео
+    if fixed_grid:
         detail_cols = cfg.photo_cols
-    elif fixed_density:
-        detail_cols = cfg.max_cols
     else:
         detail_cols = round(cfg.min_cols + stats.detail * (cfg.max_cols - cfg.min_cols))
     if photo_grid:
@@ -115,14 +117,15 @@ def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
         cols = int(max(8, min(detail_cols, src_cap, cfg.max_cols)))
         limits = {"детальность": detail_cols, "разрешение оригинала": src_cap, "максимум колонок": cfg.max_cols}
         if fixed_density:
-            del limits["детальность"]             # при фиксированной плотности детальность не участвует
+            del limits["детальность"]
+            limits = {"постоянная сетка видео": detail_cols, **limits}   # детальность кадра не участвует
     lowest = min(limits.values())
     limiter = "минимум 8 колонок" if lowest < 8 else " и ".join(k for k, v in limits.items() if v == lowest)
     cols_initial = cols
     font_initial: int | None = None
 
     while True:
-        if photo_grid:
+        if fixed_grid:
             font_px = cfg.min_font_px                 # постоянный шрифт: не растёт с разрешением оригинала
         else:
             # наименьший шрифт, при котором PNG не уже оригинала
@@ -141,7 +144,7 @@ def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
             font_px -= 1
         if grid.out_pixels <= cfg.max_output_pixels or cols <= 8:
             decision = GridDecision(detail_cols, src_cap, cfg.max_cols, cols_initial, limiter,
-                                    font_initial, font_px, cols, cfg.max_output_pixels, photo_grid)
+                                    font_initial, font_px, cols, cfg.max_output_pixels, fixed_grid)
             return grid, font_px, decision
         cols = max(8, int(cols * 0.95))
 

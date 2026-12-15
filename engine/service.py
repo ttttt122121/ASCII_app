@@ -113,7 +113,7 @@ class ConversionService:
         """Конвертирует файл.
 
         mode              - "standard" или "detailed"; действует для фото, MP4 и GIF-анимаций (плотность
-                            4 / 2 px исходника на символ, потолок 480 / 720 колонок).
+                            постоянная сетка 75 / 150 колонок, потолок 480 / 720).
         keep_audio        - только для MP4: сохранить (True) или удалить (False) звук.
         allow_truncation  - только для анимированного GIF длиннее лимита: True разрешает обработать
                             первые gif_max_seconds секунд; иначе ConversionError("truncation_required").

@@ -341,8 +341,8 @@ class ModesIntegrationTests(unittest.TestCase):
             self.assertAlmostEqual(float(p["audio"]["duration"]), float(src["audio"]["duration"]), places=1)
             self.assertAlmostEqual(float(p["video"]["duration"]), float(src["video"]["duration"]), places=2)
             grids[mode] = grid_from_log(log)
-        self.assertEqual(grids[STANDARD][0], 80)            # 320 // 4
-        self.assertEqual(grids[DETAILED][0], 160)           # 320 // 2
+        self.assertEqual(grids[STANDARD][0], 75)            # постоянная сетка видео
+        self.assertEqual(grids[DETAILED][0], 150)
 
     def test_mp4_detailed_keeps_av_offset(self):
         info = media.probe_video(self.offset)

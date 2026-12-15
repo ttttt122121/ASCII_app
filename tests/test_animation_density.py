@@ -1,8 +1,9 @@
-"""Единая плотность ASCII-детализации для фото, MP4 и GIF-анимаций.
+"""Постоянная сетка ASCII для видео: MP4 (Standard/Detailed, обычный и анимация) и GIF -> MP4.
 
-Утверждённые правила: Standard - 4 px исходника на символ, потолок 480 колонок; Detailed - 2 px на символ,
-потолок 720 колонок. Для фото расчёт прежний (детальность + те же границы), для MP4 и GIF->MP4 колонки
-задаются плотностью режима: ширина кадра // px_на_символ, но не больше потолка.
+Правило (то же, что для фото): Standard - ориентир 75 колонок, Detailed - 150, шрифт 16 px, строки
+пропорционально кадру. Колонки не зависят от разрешения и содержимого кадра; у совсем маленьких исходников
+число колонок ограничено шириной // px_на_символ (4 / 2), поэтому Detailed остаётся плотнее Standard.
+Потолок 480 / 720 колонок и лимит размера кадра сохранены. Настоящий GIF и фото считаются как раньше.
 
 Запуск: python -m unittest tests.test_animation_density -v   (планирование - только шрифт;
 интеграционные тесты - ещё ffmpeg и ffprobe)
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -45,9 +47,15 @@ FONT = _find_font()
 CAN_RUN = bool(FFMPEG and FFPROBE and FONT)
 _old_family = glyphs_mod.EXPECTED_FAMILY
 
-PPC = {STANDARD: 4, DETAILED: 2}              # утверждённая плотность: px исходника на символ
-CEILING = {STANDARD: 480, DETAILED: 720}      # утверждённый потолок колонок
-SOURCES = ((320, 180), (480, 480), (603, 450), (1280, 720))
+PPC = {STANDARD: 4, DETAILED: 2}              # нижняя граница: px исходника на символ (защита малых исходников)
+CEILING = {STANDARD: 480, DETAILED: 720}      # потолок колонок (прежний)
+TARGET = {STANDARD: 75, DETAILED: 150}        # целевая постоянная сетка видео
+SOURCES = ((320, 180), (480, 480), (603, 450), (1280, 720), (1920, 1080), (3840, 2160))
+FONT_PX = 16                                   # постоянный шрифт (min_font_px)
+
+
+def expected_cols(mode: str, width: int) -> int:
+    return max(8, min(TARGET[mode], width // PPC[mode], CEILING[mode]))
 NO_LIMIT = 10**12                              # лимит размера кадра, который заведомо не срабатывает
 
 
@@ -105,66 +113,82 @@ class DensityPlanningTests(unittest.TestCase):
                                                 cfg.anim_mp4_max_pixels, log.append, fixed_density=True)
         return grid, log
 
-    def test_density_is_exact_until_ceiling(self):
+    def test_target_grid_for_every_resolution(self):
         for w, h in SOURCES:
             for mode in (STANDARD, DETAILED):
-                grid, _, _ = self.plan_density(mode, w, h)
-                self.assertEqual(grid.cols, min(w // PPC[mode], CEILING[mode]), (mode, w, h))
+                grid, font_px, _ = self.plan_density(mode, w, h)
+                self.assertEqual(grid.cols, expected_cols(mode, w), (mode, w, h))
+                self.assertEqual(font_px, FONT_PX, (mode, w, h))               # шрифт постоянный
+                if w >= 300:
+                    self.assertEqual(grid.cols, TARGET[mode], (mode, w, h))    # 75 / 150 для всех кадров от 300 px
 
-    def test_approved_values_for_reference_source(self):
-        std, _, _ = self.plan_density(STANDARD, 603, 450)
-        det, _, _ = self.plan_density(DETAILED, 603, 450)
-        self.assertEqual((std.cols, det.cols), (150, 301))
+    def test_grid_cell_and_output_width_do_not_depend_on_resolution(self):
+        for mode in (STANDARD, DETAILED):
+            grids = [self.plan_density(mode, w, h)[0] for w, h in SOURCES if w >= 300]
+            self.assertEqual({(g.cols, g.cell_w, g.cell_h, g.out_w) for g in grids}.__len__(), 1, mode)
+
+    def test_rows_are_proportional_to_frame(self):
+        for w, h in SOURCES:
+            for mode in (STANDARD, DETAILED):
+                g = self.plan_density(mode, w, h)[0]
+                rows = max(1, round(g.cols * g.cell_w * h / (w * g.cell_h)))
+                self.assertEqual(g.rows, rows, (mode, w, h))
 
     def test_density_does_not_depend_on_frame_content(self):
         for mode in (STANDARD, DETAILED):
             cols = {plan_grid_explained(self.stats(480, 360, d), make_cfg(mode, max_output_pixels=NO_LIMIT),
                                         FONT, fixed_density=True)[0].cols for d in (0.0, 0.3, 0.7, 1.0)}
-            self.assertEqual(cols, {480 // PPC[mode]}, mode)
+            self.assertEqual(cols, {TARGET[mode]}, mode)
 
     def test_standard_and_detailed_differ_for_every_source(self):
         for w, h in SOURCES:
             std, _, _ = self.plan_density(STANDARD, w, h)
             det, _, _ = self.plan_density(DETAILED, w, h)
             self.assertGreater(det.cols, std.cols, (w, h))
+            if w >= 300:
+                self.assertEqual((std.cols, det.cols), (75, 150), (w, h))
+            self.assertGreater(det.cols * det.rows, 2 * std.cols * std.rows * 0.9, (w, h))
 
-    def test_standard_never_exceeds_480_and_detailed_never_exceeds_720(self):
-        for w in (1280, 1920, 2560, 3840, 6000, 10_000):
+    def test_small_sources_are_not_upscaled_and_modes_still_differ(self):
+        for w in (64, 100, 160, 240, 299):
+            h = w * 9 // 16
+            std, _, _ = self.plan_density(STANDARD, w, h)
+            det, _, _ = self.plan_density(DETAILED, w, h)
+            self.assertEqual((std.cols, det.cols), (max(8, w // 4), max(8, w // 2)), w)
+            self.assertLess(std.cols, 75, w)
+            self.assertGreater(det.cols, std.cols, w)
+
+    def test_never_exceeds_ceiling_and_target(self):
+        for w in (1280, 1920, 3840, 10_000):
             for mode in (STANDARD, DETAILED):
-                grid, _, dec = self.plan_density(mode, w, w * 9 // 16)
+                grid, _, _ = self.plan_density(mode, w, w * 9 // 16)
+                self.assertEqual(grid.cols, TARGET[mode], (mode, w))
                 self.assertLessEqual(grid.cols, CEILING[mode], (mode, w))
-                if w // PPC[mode] >= CEILING[mode]:
-                    self.assertEqual(grid.cols, CEILING[mode], (mode, w))         # ровно потолок
-                    self.assertIn("максимум колонок", dec.limiter)
                 animated, _ = self.plan_animation(mode, min(w, 1920), min(w, 1920) * 9 // 16)
-                self.assertLessEqual(animated.cols, CEILING[mode], (mode, w))     # и с лимитом размера кадра
+                self.assertEqual(animated.cols, TARGET[mode], (mode, w))
 
-    def test_ceiling_stops_density_growth(self):
-        for mode in (STANDARD, DETAILED):
-            big = self.plan_density(mode, 6000, 3375)[0]
-            bigger = self.plan_density(mode, 12_000, 6750)[0]
-            self.assertEqual(big.cols, bigger.cols)                                # выше потолка плотность не растёт
-            self.assertGreater(12_000 / bigger.cols, PPC[mode])
-
-    def test_real_frame_limit_keeps_density_for_small_sources(self):
-        # 320x180, 480x480 и 603x450 укладываются в лимит размера кадра MP4: плотность ровно утверждённая
-        for w, h in SOURCES[:3]:
+    def test_real_frame_limit_does_not_bind_for_normal_sources(self):
+        for w, h in SOURCES:
             for mode in (STANDARD, DETAILED):
                 grid, log = self.plan_animation(mode, w, h)
-                self.assertEqual(grid.cols, w // PPC[mode], (mode, w, h))
-                self.assertLessEqual(grid.out_pixels, make_cfg(mode).anim_mp4_max_pixels)
+                self.assertEqual(grid.cols, expected_cols(mode, w), (mode, w, h))
+                self.assertLessEqual(grid.out_pixels, make_cfg(mode).anim_mp4_max_pixels, (mode, w, h))
 
-    def test_frame_limit_at_1280x720_is_reported_not_silent(self):
-        # Существующий лимит кадра (anim_mp4_max_pixels) может не дать достичь w // px_на_символ: тогда
-        # число колонок меньше целевого, и это обязательно видно в логе планирования.
-        for mode in (STANDARD, DETAILED):
-            cfg = make_cfg(mode)
-            grid, log = self.plan_animation(mode, 1280, 720)
-            target = min(1280 // PPC[mode], CEILING[mode])
-            self.assertLessEqual(grid.cols, target)
-            self.assertLessEqual(grid.out_pixels, cfg.anim_mp4_max_pixels)
-            if grid.cols < target:
-                self.assertTrue(any(f"колонок {target} -> {grid.cols}" in line for line in log), "\n".join(log))
+    def test_frame_limit_still_works_and_is_reported(self):
+        # экстремально вытянутый кадр: лимит размера кадра по-прежнему действует и виден в логе
+        cfg = replace(make_cfg(STANDARD), anim_mp4_max_pixels=20_000)
+        log: list[str] = []
+        _, grid, _, _ = pipeline.plan_animation(Image.new("RGB", (1920, 1080), (90, 120, 150)), cfg,
+                                                cfg.anim_mp4_max_pixels, log.append, fixed_density=True)
+        self.assertLessEqual(grid.out_pixels, 20_000)
+        self.assertLess(grid.cols, 75)
+        self.assertTrue(any(f"колонок 75 -> {grid.cols}" in line for line in log), "\n".join(log))
+
+    def test_target_follows_photo_cols_setting(self):
+        # одна настройка для фото и видео: видео берёт photo_cols режима
+        self.assertEqual((config_for_mode(STANDARD).photo_cols, config_for_mode(DETAILED).photo_cols), (75, 150))
+        cfg = replace(make_cfg(STANDARD), photo_cols=100, max_output_pixels=NO_LIMIT)
+        self.assertEqual(plan_grid_explained(self.stats(1920, 1080), cfg, FONT, fixed_density=True)[0].cols, 100)
 
     def test_default_planning_is_detail_planning(self):
         # fixed_density и photo_grid по умолчанию выключены: обычный вызов (настоящий GIF) считается по-прежнему
@@ -279,14 +303,14 @@ class AnimationDensityIntegrationTests(unittest.TestCase):
             grids = {}
             for mode in (STANDARD, DETAILED):
                 out, spy, log = self.run_video(mode, f"mp4-{mode}-{animation}", animation)
-                self.assert_constant_grid(spy, 20, 320 // PPC[mode])
-                self.assertEqual(grid_cols(log), 320 // PPC[mode])
+                self.assert_constant_grid(spy, 20, TARGET[mode])
+                self.assertEqual(grid_cols(log), TARGET[mode])
                 stream = video_stream(out)
                 self.assertEqual(stream["nb_frames"], "20")
                 grid = spy.calls[0][0]
                 self.assertIn(int(stream["width"]), (grid.out_w, grid.out_w + 1))   # чётные размеры добиваются
                 grids[mode] = grid
-            self.assertEqual((grids[STANDARD].cols, grids[DETAILED].cols), (80, 160))
+            self.assertEqual((grids[STANDARD].cols, grids[DETAILED].cols), (75, 150))
             self.assertGreater(grids[DETAILED].cols * grids[DETAILED].rows,
                                3 * grids[STANDARD].cols * grids[STANDARD].rows)
 
@@ -300,8 +324,8 @@ class AnimationDensityIntegrationTests(unittest.TestCase):
         grids = {}
         for mode in (STANDARD, DETAILED):
             out, spy, log = self.run_gif(mode, f"gif-{mode}")
-            self.assert_constant_grid(spy, 6, 160 // PPC[mode])
-            self.assertEqual(grid_cols(log), 160 // PPC[mode])
+            self.assert_constant_grid(spy, 6, expected_cols(mode, 160))
+            self.assertEqual(grid_cols(log), expected_cols(mode, 160))
             stream = video_stream(out)
             self.assertEqual((stream["codec_name"], stream["nb_frames"]), ("h264", "6"))
             grids[mode] = spy.calls[0][0]

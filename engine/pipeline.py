@@ -56,7 +56,7 @@ def describe_plan(cfg: EngineConfig, grid: GridLayout, d: GridDecision) -> list[
     """Строки лога: режим и почему сетка получилась именно такой."""
     lines = [f"      режим: {MODE_LABELS.get(cfg.detail_mode, cfg.detail_mode)}"]
     if d.photo_grid:
-        lines.append(f"      колонки: постоянная сетка фото {d.detail_cols}, ширина оригинала {d.src_cap}, "
+        lines.append(f"      колонки: постоянная сетка {d.detail_cols}, по оригиналу {d.src_cap}, "
                      f"максимум {d.max_cols} -> {d.cols_initial} (ограничило: {d.limiter}); шрифт {cfg.min_font_px} px")
     else:
         lines.append(f"      колонки: по детальности {d.detail_cols}, по разрешению оригинала {d.src_cap} "
@@ -120,8 +120,9 @@ def plan_animation(
     порог чёрного. Дальше они не меняются, поэтому масштаб символов и граница
     "чёрного" остаются постоянными и не мерцают от кадра к кадру.
 
-    fixed_density=True: плотность задаётся режимом (min_src_px_per_cell px исходника на символ,
-    потолок max_cols колонок), а не детальностью кадра - так планируются MP4 и GIF->MP4.
+    fixed_density=True: постоянная сетка режима (photo_cols колонок: Standard 75, Detailed 150, шрифт 16 px,
+    не больше ширина кадра // min_src_px_per_cell), как у фотографий, а не детальность кадра - так
+    планируются MP4 и GIF->MP4.
     """
     acfg = replace(cfg, max_output_pixels=max_pixels)
     font_file = resolve_font_path(acfg.font_path)

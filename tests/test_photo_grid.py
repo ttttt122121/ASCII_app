@@ -241,22 +241,32 @@ class VideoAndGifPathsUnchangedTests(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def test_animation_grids_do_not_depend_on_photo_cols(self):
+    def test_true_gif_path_does_not_depend_on_photo_cols(self):
+        # путь настоящего GIF (детальность, без fixed_density) фото-настройку не использует
         from dataclasses import replace
         from engine.analysis import plan_grid_explained as plan
         for mode in (STANDARD, DETAILED):
             cfg = make_cfg(mode, max_output_pixels=10**9)
             for w, h in ((320, 180), (603, 450), (1280, 720)):
                 st = ImageStats(w, h, 0.5, 12.0)
-                for kw in ({"fixed_density": True}, {}):                          # MP4/GIF->MP4 и путь настоящего GIF
-                    base = plan(st, cfg, FONT, **kw)
-                    other = plan(st, replace(cfg, photo_cols=1), FONT, **kw)
-                    self.assertEqual((base[0], base[1]), (other[0], other[1]), (mode, w, h, kw))
-        # плотность анимаций прежняя: ширина // 4 (Standard) и // 2 (Detailed)
-        self.assertEqual(plan(ImageStats(603, 450, 0.5, 12.0), make_cfg(STANDARD, max_output_pixels=10**9), FONT,
-                              fixed_density=True)[0].cols, 150)
-        self.assertEqual(plan(ImageStats(603, 450, 0.5, 12.0), make_cfg(DETAILED, max_output_pixels=10**9), FONT,
-                              fixed_density=True)[0].cols, 301)
+                base = plan(st, cfg, FONT)
+                other = plan(st, replace(cfg, photo_cols=1), FONT)
+                self.assertEqual((base[0], base[1]), (other[0], other[1]), (mode, w, h))
+        self.assertEqual(plan(ImageStats(603, 450, 0.5, 12.0), make_cfg(STANDARD, max_output_pixels=10**9),
+                              FONT)[0].cols, 150)
+        self.assertEqual(plan(ImageStats(603, 450, 0.5, 12.0), make_cfg(DETAILED, max_output_pixels=10**9),
+                              FONT)[0].cols, 301)
+
+    def test_video_fixed_density_uses_same_grid_as_photos(self):
+        from engine.analysis import plan_grid_explained as plan
+        for mode, cols in ((STANDARD, 75), (DETAILED, 150)):
+            cfg = make_cfg(mode, max_output_pixels=10**9)
+            for w, h in ((603, 450), (1280, 720), (3840, 2160)):
+                st = ImageStats(w, h, 0.5, 12.0)
+                v = plan(st, cfg, FONT, fixed_density=True)
+                p = plan(st, cfg, FONT, photo_grid=True)
+                self.assertEqual((v[0], v[1]), (p[0], p[1]), (mode, w, h))
+                self.assertEqual(v[0].cols, cols)
 
     def test_video_and_gif_paths_never_use_photo_grid(self):
         calls = []
