@@ -397,6 +397,72 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         status.answer_animation.assert_not_called()
         status.answer_video.assert_not_called()
 
+    # ---------------------------------------------------------------- режим во всех GIF-сценариях
+
+    async def gif_scenario(self, name: str, mode_choice: str):
+        """Три входа GIF-вывода: обычный MP4 -> «GIF», исходный GIF, Telegram-анимация. Возвращает (status, id)."""
+        if name == "mp4":
+            status = await self.send(upload_info(UID_A, file_type="video", format="mp4", has_audio=True))
+            await self.pick_output(status, UID_A, "g")
+        elif name == "gif":
+            status = await self.send(upload_info(UID_A, file_type="animation", format="gif",
+                                                 max_processing_seconds=5.0))
+        else:
+            status = await self.send(upload_info(UID_A, file_type="video", format="mp4", has_audio=False),
+                                     animation=True)
+        self.assertEqual(self.keyboard(status), [f"mode:s:{UID_A}", f"mode:d:{UID_A}"], name)   # выбор режима есть всегда
+        return status
+
+    async def test_every_gif_scenario_sends_chosen_mode_to_backend(self):
+        self.complete_job()
+        for name in ("mp4", "gif", "telegram"):
+            for choice, mode in (("s", "standard"), ("d", "detailed")):
+                status = await self.gif_scenario(name, choice)
+                await self.choose(status, UID_A, choice)
+                call = self.job_call()
+                self.assertEqual(call["mode"], mode, (name, mode))
+                self.assertFalse(call["confirm_truncate"])
+                self.assertEqual(call["animation"], name != "gif", (name, mode))       # у настоящего GIF флага нет
+                status.answer_animation.assert_awaited_once()
+                status.answer_video.assert_not_called()
+
+    async def test_mode_survives_truncation_confirmation_in_every_gif_scenario(self):
+        self.complete_job()
+        for name in ("mp4", "gif", "telegram"):
+            for choice, mode in (("s", "standard"), ("d", "detailed")):
+                self.backend.create_job.reset_mock()
+                self.backend.create_job.side_effect = [
+                    BackendError("truncation_required", 422, {"limit_seconds": 5.0, "source_seconds": 12.0}),
+                    {"job_id": "j" * 32}]
+                if name == "gif":                                    # настоящий GIF: длительность известна из upload
+                    self.backend.create_job.side_effect = [{"job_id": "j" * 32}]     # проба не нужна
+                    status = await self.send(upload_info(UID_A, file_type="animation", format="gif",
+                                                         status="requires_confirmation", requires_confirmation=True,
+                                                         max_processing_seconds=5.0))
+                    await self.choose(status, UID_A, choice)
+                    self.backend.create_job.assert_not_called()      # сначала вопрос об обрезке
+                else:
+                    status = await self.gif_scenario(name, choice)
+                    await self.choose(status, UID_A, choice)
+                    self.assertFalse(self.job_call()["confirm_truncate"])    # проба без согласия, режим уже выбран
+                    self.assertEqual(self.job_call()["mode"], mode, (name, mode))
+                self.assertIn("5", status.edit_text.call_args.args[0])        # вопрос об обрезке задан
+                await self.confirm(status, UID_A, "y")
+                call = self.job_call()
+                self.assertEqual((call["mode"], call["confirm_truncate"]), (mode, True), (name, mode))
+                self.assertEqual(call["animation"], name != "gif", (name, mode))
+                status.answer_animation.assert_awaited_once()
+                self.backend.create_job.side_effect = None
+
+    async def test_declined_truncation_creates_no_job_in_both_modes(self):
+        for choice in ("s", "d"):
+            self.backend.create_job.reset_mock()
+            self.backend.create_job.side_effect = BackendError("truncation_required", 422, {"limit_seconds": 5.0})
+            status = await self.gif_scenario("telegram", choice)
+            await self.choose(status, UID_A, choice)
+            await self.confirm(status, UID_A, "n")
+            self.assertEqual(self.backend.create_job.await_count, 1)       # только проба без согласия
+
     async def test_animation_flag_ignored_when_backend_sees_real_gif(self):
         status = await self.send(upload_info(UID_A, file_type="animation", format="gif"), animation=True)
         await self.choose(status, UID_A, "s")
