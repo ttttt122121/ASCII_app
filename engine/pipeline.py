@@ -56,8 +56,8 @@ def describe_plan(cfg: EngineConfig, grid: GridLayout, d: GridDecision) -> list[
     """Строки лога: режим и почему сетка получилась именно такой."""
     lines = [f"      режим: {MODE_LABELS.get(cfg.detail_mode, cfg.detail_mode)}"]
     if d.photo_grid:
-        lines.append(f"      колонки: постоянная сетка фото {d.detail_cols}, максимум {d.max_cols} "
-                     f"-> {d.cols_initial} (ограничило: {d.limiter}); шрифт {cfg.min_font_px} px")
+        lines.append(f"      колонки: постоянная сетка фото {d.detail_cols}, ширина оригинала {d.src_cap}, "
+                     f"максимум {d.max_cols} -> {d.cols_initial} (ограничило: {d.limiter}); шрифт {cfg.min_font_px} px")
     else:
         lines.append(f"      колонки: по детальности {d.detail_cols}, по разрешению оригинала {d.src_cap} "
                      f"(не меньше {cfg.min_src_px_per_cell} px на символ), максимум {d.max_cols} "

@@ -179,8 +179,8 @@ class DensityPlanningTests(unittest.TestCase):
                                       CEILING[mode]))
                 self.assertEqual(implicit[0].cols, expected, (mode, d))
 
-    def test_photo_603x450_is_unchanged_in_both_modes(self):
-        # эталон: Standard 150 колонок (~4 px на символ), Detailed 301 колонка (~2 px на символ)
+    def test_detail_planning_603x450_is_unchanged_in_both_modes(self):
+        # прежний расчёт по детальности (путь настоящего GIF; не фото): 150 колонок (~4 px на символ) и 301 (~2 px)
         for mode, cols in ((STANDARD, 150), (DETAILED, 301)):
             grid, _, dec = plan_grid_explained(self.stats(603, 450, 0.5),
                                                make_cfg(mode, max_output_pixels=50_000_000), FONT)
@@ -415,9 +415,9 @@ class UnifiedCeilingTests(unittest.TestCase):
                 self.assertLessEqual(grid.cols, CEILING[mode], (mode, w))
                 self.assert_proportions(grid, w, h)
             self.assertGreater(grids[DETAILED].cols, grids[STANDARD].cols, w)       # режимы остаются разными
-        for w in (603, 1920, 3840):                                                 # фото: постоянная сетка 150 / 301
-            self.assertEqual(capture_photo_grid(self.photos[w], STANDARD).cols, 150, w)
-            self.assertEqual(capture_photo_grid(self.photos[w], DETAILED).cols, 301, w)
+        for w in (603, 1920, 3840):                                                 # фото: постоянная сетка 75 / 150
+            self.assertEqual(capture_photo_grid(self.photos[w], STANDARD).cols, 75, w)
+            self.assertEqual(capture_photo_grid(self.photos[w], DETAILED).cols, 150, w)
 
     def test_mp4_paths_respect_ceiling_and_frame_limit(self):
         for w, h in self.HIGH:

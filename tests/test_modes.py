@@ -302,8 +302,8 @@ class ModesIntegrationTests(unittest.TestCase):
             self.assertTrue(res.output_path.is_file())
             self.assertTrue(any("режим:" in line for line in log))
             self.assertTrue(any("ограничило:" in line for line in log))
-        self.assertEqual(cols[STANDARD], 150)               # фото: постоянная сетка, не зависит от ширины 480
-        self.assertEqual(cols[DETAILED], 301)
+        self.assertEqual(cols[STANDARD], 75)                # фото: постоянная сетка, не зависит от ширины 480
+        self.assertEqual(cols[DETAILED], 150)
 
     def test_photo_names_do_not_collide_between_modes(self):
         out = self.out("имена")

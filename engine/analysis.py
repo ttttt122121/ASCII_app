@@ -91,10 +91,12 @@ def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
     (Standard 4 px на символ, Detailed 2 px), - но не больше cfg.max_cols (480 / 720).
 
     photo_grid=True (фотографии): постоянная сетка независимо от разрешения оригинала - cfg.photo_cols
-    колонок (Standard 150, Detailed 301) и постоянный шрифт cfg.min_font_px (Consolas Bold 16 px, ячейка
-    9x19), строки пропорциональны оригиналу. Детальность и ширина оригинала на число колонок и размер
-    шрифта не влияют. Лимит размера кадра (max_output_pixels) по-прежнему соблюдается: при его превышении
-    шрифт уменьшается до hard_min_font_px, затем число колонок.
+    колонок (Standard 75, Detailed 150) и постоянный шрифт cfg.min_font_px (Consolas Bold 16 px, ячейка
+    9x19), строки пропорциональны оригиналу. Детальность на число колонок и размер шрифта не влияет.
+    Единственное ограничение по оригиналу: колонок не больше его ширины в пикселях (не меньше одного
+    пикселя на колонку), чтобы маленькие фотографии не увеличивались искусственно; у больших фотографий
+    число колонок равно целевому. Лимит размера кадра (max_output_pixels) по-прежнему соблюдается: при его
+    превышении шрифт уменьшается до hard_min_font_px, затем число колонок.
 
     По умолчанию (оба флага выключены) расчёт прежний, по детальности: так планируется настоящий GIF.
     """
@@ -104,11 +106,12 @@ def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
         detail_cols = cfg.max_cols
     else:
         detail_cols = round(cfg.min_cols + stats.detail * (cfg.max_cols - cfg.min_cols))
-    src_cap = stats.width // cfg.min_src_px_per_cell
     if photo_grid:
-        cols = int(max(8, min(detail_cols, cfg.max_cols)))        # разрешение оригинала не ограничивает
-        limits = {"постоянная сетка фото": detail_cols, "максимум колонок": cfg.max_cols}
+        src_cap = stats.width                                     # не больше одной колонки на пиксель ширины
+        cols = int(max(8, min(detail_cols, src_cap, cfg.max_cols)))
+        limits = {"постоянная сетка фото": detail_cols, "ширина оригинала": src_cap, "максимум колонок": cfg.max_cols}
     else:
+        src_cap = stats.width // cfg.min_src_px_per_cell
         cols = int(max(8, min(detail_cols, src_cap, cfg.max_cols)))
         limits = {"детальность": detail_cols, "разрешение оригинала": src_cap, "максимум колонок": cfg.max_cols}
         if fixed_density:

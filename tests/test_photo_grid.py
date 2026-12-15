@@ -1,7 +1,7 @@
 """Фотографии: постоянная сетка независимо от разрешения оригинала.
 
-Standard - 150 колонок, Detailed - 301 колонка, шрифт Consolas Bold 16 px (ячейка 9x19), строки
-пропорциональны оригиналу. Эталоны: "примеры для куратора" (исходник 603x450).
+Standard - 75 колонок, Detailed - 150 колонок (соотношение 2:1), шрифт Consolas Bold 16 px (ячейка 9x19),
+строки пропорциональны оригиналу. Эталоны: "примеры для куратора" (исходник 603x450).
 
 Запуск: python -m unittest tests.test_photo_grid -v
 Побайтовое сравнение с эталонными PNG выполняется только с настоящим Consolas Bold (Windows).
@@ -28,7 +28,7 @@ from engine.config import DETAILED, STANDARD, EngineConfig, config_for_mode
 from engine.glyphs import measure_cell
 
 REFERENCE_DIR = Path(__file__).resolve().parent.parent / "примеры для куратора"
-PHOTO_COLS = {STANDARD: 150, DETAILED: 301}
+PHOTO_COLS = {STANDARD: 75, DETAILED: 150}
 SIZES = ((603, 450), (1206, 900), (1800, 1200), (3000, 4000))
 FFMPEG = shutil.which("ffmpeg")
 
@@ -131,13 +131,60 @@ class PhotoFixedGridTests(unittest.TestCase):
         for photo in self.photos.values():
             self.assertGreater(planned(photo, DETAILED)[0].cols, planned(photo, STANDARD)[0].cols)
 
-    def test_columns_do_not_depend_on_detail_or_width(self):
+    def test_target_values_are_75_and_150_with_two_to_one_ratio(self):
+        self.assertEqual((make_cfg(STANDARD).photo_cols, make_cfg(DETAILED).photo_cols), (75, 150))
+        for size, photo in self.photos.items():
+            std, _, _ = planned(photo, STANDARD)
+            det, _, _ = planned(photo, DETAILED)
+            self.assertEqual((std.cols, det.cols), (75, 150), size)
+            self.assertEqual(det.cols, 2 * std.cols, size)                      # детализация 2:1
+            self.assertEqual(det.out_w, 2 * std.out_w, size)                    # ширина PNG тоже 2:1
+            self.assertAlmostEqual(det.rows / std.rows, 2.0, delta=0.1 * 2.0, msg=str(size))
+
+    def test_columns_do_not_depend_on_detail_or_large_width(self):
+        # от ширины оригинала зависит только маленькое фото (см. тесты ниже); от детальности - никогда
         for mode in (STANDARD, DETAILED):
             cfg = make_cfg(mode, max_output_pixels=10**9)
-            for w, h in ((100, 80), (603, 450), (6000, 4000)):
+            for w, h in ((603, 450), (1206, 900), (6000, 4000)):
                 for detail in (0.0, 0.5, 1.0):
                     grid, font_px, _ = plan_grid_explained(ImageStats(w, h, detail, 12.0), cfg, FONT, photo_grid=True)
                     self.assertEqual((grid.cols, font_px), (PHOTO_COLS[mode], 16), (mode, w, h, detail))
+
+    def test_small_photos_are_limited_by_source_width(self):
+        # не больше одной колонки на пиксель ширины: маленькие фото не увеличиваются искусственно
+        for mode in (STANDARD, DETAILED):
+            cfg = make_cfg(mode, max_output_pixels=10**9)
+            for w in (20, 40, 74, 75, 76, 100, 149, 150, 151, 200, 500):
+                for detail in (0.0, 1.0):
+                    grid, font_px, dec = plan_grid_explained(ImageStats(w, w * 3 // 4, detail, 12.0), cfg, FONT,
+                                                             photo_grid=True)
+                    self.assertEqual(grid.cols, max(8, min(PHOTO_COLS[mode], w)), (mode, w, detail))
+                    self.assertLessEqual(grid.cols, w)
+                    self.assertEqual(font_px, 16)                          # шрифт постоянный и для маленьких фото
+                    if w < PHOTO_COLS[mode]:
+                        self.assertIn("ширина оригинала", dec.limiter, (mode, w))
+                        self.assertEqual(dec.src_cap, w)
+
+    def test_large_photos_keep_target_columns(self):
+        for mode in (STANDARD, DETAILED):
+            cfg = make_cfg(mode, max_output_pixels=10**9)
+            for w in (PHOTO_COLS[mode], PHOTO_COLS[mode] + 1, 603, 1206, 3000, 6000):
+                grid, _, dec = plan_grid_explained(ImageStats(w, w * 2 // 3, 0.5, 12.0), cfg, FONT, photo_grid=True)
+                self.assertEqual(grid.cols, PHOTO_COLS[mode], (mode, w))
+                self.assertFalse(dec.pixel_limit_applied, (mode, w))
+
+    def test_small_photo_pipeline_keeps_proportions_and_width_cap(self):
+        for mode in (STANDARD, DETAILED):
+            for w, h in ((100, 80), (60, 120), (75, 60), (149, 100)):
+                photo = self.tmp / f"маленькое{w}x{h}.png"
+                self.base.resize((w, h), Image.Resampling.LANCZOS).save(photo)
+                grid, font_px, _ = planned(photo, mode)
+                self.assertEqual(grid.cols, min(PHOTO_COLS[mode], w), (mode, w, h))
+                self.assertEqual(font_px, 16)
+                self.assertEqual(grid.rows, max(1, round(grid.cols * grid.cell_w * h / (w * grid.cell_h))), (mode, w, h))
+        # режимы различаются там, где ширина позволяет: 149 px -> Standard 75 и Detailed 149
+        photo = self.tmp / "маленькое149x100.png"
+        self.assertEqual((planned(photo, STANDARD)[0].cols, planned(photo, DETAILED)[0].cols), (75, 149))
 
     def test_output_pixel_limit_still_holds(self):
         for mode in (STANDARD, DETAILED):
@@ -165,9 +212,9 @@ class PhotoFixedGridTests(unittest.TestCase):
         src = REFERENCE_DIR / "исходник.jpg"
         if not src.is_file():
             self.skipTest("нет папки примеры для куратора")
-        for mode, name, size in ((STANDARD, "standard.png", (1350, 1007)), (DETAILED, "detailed.png", (2709, 2014))):
+        for mode, name, size in ((STANDARD, "standard.png", (675, 513)), (DETAILED, "detailed.png", (1350, 1007))):
             res = pipeline.run(src, make_cfg(mode, self.tmp / f"эталон-{mode}"), log=lambda m: None)
-            self.assertEqual((res.grid.cols, res.grid.cell_w, res.grid.cell_h) [0], PHOTO_COLS[mode])
+            self.assertEqual(res.grid.cols, PHOTO_COLS[mode])
             with Image.open(res.output_path) as im:
                 self.assertEqual(im.size, (res.grid.out_w, res.grid.out_h))
                 if IS_CONSOLAS:
@@ -193,6 +240,23 @@ class VideoAndGifPathsUnchangedTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_animation_grids_do_not_depend_on_photo_cols(self):
+        from dataclasses import replace
+        from engine.analysis import plan_grid_explained as plan
+        for mode in (STANDARD, DETAILED):
+            cfg = make_cfg(mode, max_output_pixels=10**9)
+            for w, h in ((320, 180), (603, 450), (1280, 720)):
+                st = ImageStats(w, h, 0.5, 12.0)
+                for kw in ({"fixed_density": True}, {}):                          # MP4/GIF->MP4 и путь настоящего GIF
+                    base = plan(st, cfg, FONT, **kw)
+                    other = plan(st, replace(cfg, photo_cols=1), FONT, **kw)
+                    self.assertEqual((base[0], base[1]), (other[0], other[1]), (mode, w, h, kw))
+        # плотность анимаций прежняя: ширина // 4 (Standard) и // 2 (Detailed)
+        self.assertEqual(plan(ImageStats(603, 450, 0.5, 12.0), make_cfg(STANDARD, max_output_pixels=10**9), FONT,
+                              fixed_density=True)[0].cols, 150)
+        self.assertEqual(plan(ImageStats(603, 450, 0.5, 12.0), make_cfg(DETAILED, max_output_pixels=10**9), FONT,
+                              fixed_density=True)[0].cols, 301)
 
     def test_video_and_gif_paths_never_use_photo_grid(self):
         calls = []
