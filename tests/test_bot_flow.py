@@ -1,4 +1,4 @@
-"""Тесты сценария Telegram-бота на заглушках (без Telegram и Backend): выбор детализации, GIF, MP4-анимация.
+"""Тесты сценария Telegram-бота на заглушках (без Telegram и Backend): выбор способа вывода MP4, детализации, GIF.
 
 Запуск: python -m unittest tests.test_bot_flow -v   (нужен aiogram)
 """
@@ -56,6 +56,9 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         status.chat = MagicMock(id=CHAT)
         status.edit_text = AsyncMock()
         status.answer = AsyncMock()
+        status.answer_video = AsyncMock()
+        status.answer_animation = AsyncMock()
+        status.answer_document = AsyncMock()
         return status
 
     def incoming(self, status):
@@ -84,6 +87,18 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         query = self.query(status, f"mode:{choice}:{upload_id}", user)
         await handlers.on_mode_choice(query, self.bot, self.backend, self.pending, self.guard)
         return query
+
+    async def pick_output(self, status, upload_id: str, choice: str, user: int = USER):
+        query = self.query(status, f"out:{choice}:{upload_id}", user)
+        await handlers.on_output_choice(query, self.pending)
+        return query
+
+    def complete_job(self, media_type: str = "video/mp4"):
+        self.backend.get_job.return_value = {"status": "completed"}
+        self.backend.download_result = AsyncMock(return_value=media_type)
+
+    def keyboard(self, status) -> list[str]:
+        return [b.callback_data for b in status.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0]]
 
     async def confirm(self, status, upload_id: str, answer: str, user: int = USER):
         query = self.query(status, f"gif:{answer}:{upload_id}", user)
@@ -227,10 +242,160 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_regular_video_is_not_treated_as_animation(self):
         status = await self.send(upload_info(UID_A, file_type="video", format="mp4", duration_seconds=25.0,
                                              has_audio=True))
+        self.assertEqual(status.edit_text.call_args.args[0], handlers.texts.OUTPUT_QUESTION)    # сначала способ вывода
+        await self.pick_output(status, UID_A, "v")
         self.assertEqual(status.edit_text.call_args.args[0], handlers.texts.MODE_QUESTION)
         await self.choose(status, UID_A, "d")
         call = self.job_call()
         self.assertEqual((call["mode"], call["confirm_truncate"], call["animation"]), ("detailed", False, False))
+
+    # ---------------------------------------------------------------- выбор способа вывода MP4
+
+    async def test_regular_mp4_asks_output_first_and_creates_no_job(self):
+        status = await self.send(upload_info(UID_A, file_type="video", format="mp4", has_audio=True))
+        self.backend.create_job.assert_not_called()
+        self.assertEqual(status.edit_text.call_args.args[0], handlers.texts.OUTPUT_QUESTION)
+        self.assertEqual(self.keyboard(status), [f"out:v:{UID_A}", f"out:g:{UID_A}"])
+        self.assertTrue(self.guard.acquire(CHAT))
+        self.guard.release(CHAT)
+
+    async def test_video_output_keeps_audio_and_sends_video(self):
+        self.complete_job()
+        status = await self.send(upload_info(UID_A, file_type="video", format="mp4", has_audio=True))
+        await self.pick_output(status, UID_A, "v")
+        self.assertEqual(self.keyboard(status), [f"mode:s:{UID_A}", f"mode:d:{UID_A}"])
+        self.backend.create_job.assert_not_called()                  # после способа вывода задачи ещё нет
+        await self.choose(status, UID_A, "s")
+        call = self.job_call()
+        self.assertEqual((call["mode"], call["animation"], call["keep_audio"]), ("standard", False, True))
+        status.answer_video.assert_awaited_once()
+        status.answer_animation.assert_not_called()
+
+    async def test_gif_output_uses_animation_rules_without_audio_and_sends_animation(self):
+        self.complete_job()
+        for choice, mode in (("s", "standard"), ("d", "detailed")):
+            status = await self.send(upload_info(UID_A, file_type="video", format="mp4", has_audio=True))
+            await self.pick_output(status, UID_A, "g")
+            await self.choose(status, UID_A, choice)
+            call = self.job_call()
+            self.assertEqual((call["mode"], call["animation"], call["keep_audio"], call["confirm_truncate"]),
+                             (mode, True, False, False))
+            status.answer_animation.assert_awaited_once()
+            status.answer_video.assert_not_called()
+
+    async def test_gif_output_of_long_mp4_asks_truncation_then_sends_animation(self):
+        self.complete_job()
+        self.backend.create_job.side_effect = [
+            BackendError("truncation_required", 422, {"limit_seconds": 5.0, "source_seconds": 20.0}),
+            {"job_id": "j" * 32}]
+        status = await self.send(upload_info(UID_A, file_type="video", format="mp4", duration_seconds=20.0))
+        await self.pick_output(status, UID_A, "g")
+        await self.choose(status, UID_A, "d")
+        self.assertEqual(self.backend.create_job.await_count, 1)
+        self.assertIn("5", status.edit_text.call_args.args[0])
+        await self.confirm(status, UID_A, "y")
+        call = self.job_call()
+        self.assertEqual((call["mode"], call["confirm_truncate"], call["animation"], call["keep_audio"]),
+                         ("detailed", True, True, False))
+        status.answer_animation.assert_awaited_once()
+        status.answer_video.assert_not_called()
+
+    async def test_declined_truncation_for_gif_output_creates_no_job(self):
+        self.backend.create_job.side_effect = BackendError("truncation_required", 422, {"limit_seconds": 5.0})
+        status = await self.send(upload_info(UID_A, file_type="video", format="mp4"))
+        await self.pick_output(status, UID_A, "g")
+        await self.choose(status, UID_A, "s")
+        await self.confirm(status, UID_A, "n")
+        self.assertEqual(self.backend.create_job.await_count, 1)
+
+    async def test_mode_cannot_be_chosen_before_output(self):
+        status = await self.send(upload_info(UID_A, file_type="video", format="mp4"))
+        query = await self.choose(status, UID_A, "s")
+        self.backend.create_job.assert_not_called()
+        self.assertTrue(query.answer.call_args.kwargs["show_alert"])
+        await self.pick_output(status, UID_A, "v")                   # запись осталась: выбор вывода всё ещё работает
+        await self.choose(status, UID_A, "s")
+        self.assertEqual(self.backend.create_job.await_count, 1)
+
+    async def test_output_double_click_and_foreign_user_and_expired(self):
+        status = await self.send(upload_info(UID_A, file_type="video", format="mp4"))
+        foreign = await self.pick_output(status, UID_A, "g", user=2)
+        self.assertTrue(foreign.answer.call_args.kwargs["show_alert"])
+        await self.pick_output(status, UID_A, "g")
+        again = await self.pick_output(status, UID_A, "v")           # второе нажатие не меняет выбор
+        self.assertTrue(again.answer.call_args.kwargs["show_alert"])
+        await self.choose(status, UID_A, "s")
+        self.assertTrue(self.job_call()["animation"])                # остался первый выбор: GIF
+        stale = await self.pick_output(self.status_message(), "c" * 32, "v")
+        self.assertTrue(stale.answer.call_args.kwargs["show_alert"])
+        bad = self.query(status, f"out:x:{UID_A}")
+        await handlers.on_output_choice(bad, self.pending)
+        self.assertTrue(bad.answer.call_args.kwargs["show_alert"])
+
+    async def test_two_mp4_uploads_keep_separate_outputs(self):
+        first = await self.send(upload_info(UID_A, file_type="video", format="mp4"))
+        second = await self.send(upload_info(UID_B, file_type="video", format="mp4"))
+        await self.pick_output(second, UID_B, "g")
+        await self.pick_output(first, UID_A, "v")
+        await self.choose(second, UID_B, "s")
+        await self.choose(first, UID_A, "s")
+        flags = {c.args[0]: c.kwargs["animation"] for c in self.backend.create_job.call_args_list}
+        self.assertEqual(flags, {UID_B: True, UID_A: False})
+
+    async def test_busy_chat_keeps_output_choice_flow_available(self):
+        status = await self.send(upload_info(UID_A, file_type="video", format="mp4"))
+        await self.pick_output(status, UID_A, "g")
+        self.assertTrue(self.guard.acquire(CHAT))                    # идёт другая обработка
+        busy = await self.choose(status, UID_A, "s")
+        self.assertTrue(busy.answer.call_args.kwargs["show_alert"])
+        self.backend.create_job.assert_not_called()
+        self.guard.release(CHAT)
+        await self.choose(status, UID_A, "s")
+        self.assertEqual(self.backend.create_job.await_count, 1)
+
+    async def test_mp4_sent_as_document_also_asks_output(self):
+        status = self.status_message()
+        self.backend.upload.return_value = upload_info(UID_A, file_type="video", format="mp4", has_audio=True)
+        message = self.incoming(status)
+        message.document = MagicMock(file_id="f", file_size=1000, mime_type="video/mp4", file_name="clip.mp4")
+        await handlers.on_document(message, self.bot, self.backend, self.pending, self.guard)
+        self.assertEqual(status.edit_text.call_args.args[0], handlers.texts.OUTPUT_QUESTION)
+
+    async def test_mp4_sent_as_video_also_asks_output(self):
+        status = self.status_message()
+        self.backend.upload.return_value = upload_info(UID_A, file_type="video", format="mp4", has_audio=True)
+        message = self.incoming(status)
+        message.video = MagicMock(file_id="f", file_size=1000)
+        await handlers.on_video(message, self.bot, self.backend, self.pending, self.guard)
+        self.assertEqual(status.edit_text.call_args.args[0], handlers.texts.OUTPUT_QUESTION)
+
+    async def test_gif_and_photo_have_no_output_choice(self):
+        cases = ((upload_info(UID_A, file_type="animation", format="gif", max_processing_seconds=5.0), False),
+                 (upload_info(UID_A, file_type="video", format="mp4", has_audio=False), True),   # Telegram-анимация
+                 (upload_info(UID_A), False))                                                        # фото
+        for upload, animation in cases:
+            status = await self.send(upload, animation=animation)
+            self.assertEqual(status.edit_text.call_args.args[0], handlers.texts.MODE_QUESTION, upload)
+            self.assertEqual(self.keyboard(status), [f"mode:s:{UID_A}", f"mode:d:{UID_A}"])
+
+    async def test_gif_results_are_sent_as_animation(self):
+        self.complete_job()
+        cases = ((upload_info(UID_A, file_type="animation", format="gif", max_processing_seconds=5.0), False),
+                 (upload_info(UID_B, file_type="video", format="mp4", has_audio=False), True))
+        for upload, animation in cases:
+            status = await self.send(upload, animation=animation)
+            await self.choose(status, upload["upload_id"], "s")
+            status.answer_animation.assert_awaited_once()
+            status.answer_video.assert_not_called()
+            self.assertTrue(self.job_call()["keep_audio"])           # прежний запрос Backend для GIF не менялся
+
+    async def test_photo_result_is_still_sent_as_document(self):
+        self.complete_job("image/png")
+        status = await self.send(upload_info(UID_A))
+        await self.choose(status, UID_A, "s")
+        status.answer_document.assert_awaited_once()
+        status.answer_animation.assert_not_called()
+        status.answer_video.assert_not_called()
 
     async def test_animation_flag_ignored_when_backend_sees_real_gif(self):
         status = await self.send(upload_info(UID_A, file_type="animation", format="gif"), animation=True)

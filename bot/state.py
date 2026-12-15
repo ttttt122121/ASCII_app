@@ -17,19 +17,24 @@ class Pending:
     needs_truncate: bool = False       # GIF длиннее лимита: после выбора режима нужно согласие на обрезку
     mode: str | None = None            # None - режим ещё не выбран; иначе "standard" или "detailed"
     truncate_seconds: float | None = None   # сколько секунд будет обработано (известно перед вопросом об обрезке)
+    awaiting_output: bool = False      # обычный MP4: сначала нужен выбор способа вывода (видео или GIF)
+    output: str | None = None          # выбранный способ вывода MP4: "video" или "gif"; None - выбора не было
+    send_animation: bool = False       # результат отправлять как Telegram Animation (GIF-сценарии и вывод "gif")
 
 
 class PendingConfirmations:
-    """Загрузки, ожидающие ответа пользователя: сначала выбор режима, затем (для длинных GIF) согласие на обрезку."""
+    """Загрузки, ожидающие ответа пользователя: сначала (для обычного MP4) способ вывода, затем режим, затем (для длинных GIF) согласие на обрезку."""
 
     def __init__(self) -> None:
         self._items: dict[str, Pending] = {}
 
     def add(self, upload_id: str, user_id: int, *, animation: bool = False, needs_truncate: bool = False,
-            mode: str | None = None, truncate_seconds: float | None = None) -> None:
+            mode: str | None = None, truncate_seconds: float | None = None, awaiting_output: bool = False,
+            output: str | None = None, send_animation: bool = False) -> None:
         now = time.monotonic()
         self._items = {k: v for k, v in self._items.items() if now - v.created < CONFIRM_TTL_SECONDS}
-        self._items[upload_id] = Pending(user_id, now, animation, needs_truncate, mode, truncate_seconds)
+        self._items[upload_id] = Pending(user_id, now, animation, needs_truncate, mode, truncate_seconds,
+                                         awaiting_output, output, send_animation)
 
     def peek(self, upload_id: str, user_id: int) -> Pending | None:
         """Запись, если вопрос задавался именно этому пользователю и не устарел; иначе None. Запись не удаляется."""

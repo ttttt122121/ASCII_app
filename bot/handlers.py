@@ -1,9 +1,11 @@
 """Обработчики Telegram: /start, приём фото, GIF и MP4, выбор детализации, подтверждение обрезки GIF, выдача результата.
 
-Поток: скачать файл из Telegram во временный файл -> POST /uploads -> выбор детализации (Standard/Detailed, для каждой
+Поток: скачать файл из Telegram во временный файл -> POST /uploads -> (обычный MP4: выбор способа вывода «Видео» или «GIF») -> выбор детализации (Standard/Detailed, для каждой
 загрузки заново) -> (вопрос про обрезку GIF и MP4-анимации) -> POST /jobs -> опрос GET /jobs/{id} через asyncio.sleep
 -> GET /jobs/{id}/result во временный файл -> отправка пользователю. Задача создаётся только после всех выборов.
-Всё, что выбрано для загрузки, хранится в PendingConfirmations по upload_id.
+«Видео» - обычное MP4 со звуком, отправка видео; «GIF» - существующий режим анимации Backend (animation=true: без звука,
+не больше 5 секунд, подтверждение обрезки), отправка Telegram Animation. Всё, что выбрано для загрузки, хранится в
+PendingConfirmations по upload_id.
 Пользователю показываются только тексты из bot.texts; причины ошибок Backend пишутся в лог кодом.
 """
 from __future__ import annotations
@@ -33,6 +35,7 @@ JOB_TIMEOUT_SECONDS = 20 * 60
 MAX_POLL_ERRORS = 5                             # подряд неудачных опросов, после чего обработка прекращается
 DEFAULT_TRUNCATE_SECONDS = 5.0
 MODES = {"s": "standard", "d": "detailed"}      # значения callback_data -> mode для POST /jobs
+OUTPUTS = {"v": "video", "g": "gif"}            # значения callback_data -> способ вывода обычного MP4
 
 DOCUMENT_MIME = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
                  "video/mp4": ".mp4"}
@@ -63,6 +66,12 @@ def _mode_keyboard(upload_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=texts.BTN_STANDARD, callback_data=f"mode:s:{upload_id}"),
         InlineKeyboardButton(text=texts.BTN_DETAILED, callback_data=f"mode:d:{upload_id}")]])
+
+
+def _output_keyboard(upload_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=texts.BTN_VIDEO, callback_data=f"out:v:{upload_id}"),
+        InlineKeyboardButton(text=texts.BTN_GIF, callback_data=f"out:g:{upload_id}")]])
 
 
 # ----------------------------------------------------------------------------- команды и приём файлов
@@ -121,6 +130,31 @@ async def _ack(query: CallbackQuery, text: str | None = None, alert: bool = Fals
         logger.info("Не удалось ответить на callback-запрос")
 
 
+@router.callback_query(F.data.startswith("out:"))
+async def on_output_choice(query: CallbackQuery, pending: PendingConfirmations) -> None:
+    """Способ вывода обычного MP4. Задача не создаётся и обработка не занимает чат, поэтому ChatGuard не нужен:
+    запись проверяется и заменяется без await между шагами, так что двойное нажатие и чужой callback отсекаются."""
+    try:
+        _, choice, upload_id = (query.data or "").split(":", 2)
+    except ValueError:
+        await _ack(query)
+        return
+    status = query.message
+    output = OUTPUTS.get(choice)
+    if not isinstance(status, Message) or output is None:
+        await _ack(query, texts.CONFIRM_EXPIRED, alert=True)
+        return
+    item = pending.peek(upload_id, query.from_user.id)           # None: устарел или чужой
+    if item is None or not item.awaiting_output or pending.take(upload_id, query.from_user.id) is None:
+        await _ack(query, texts.CONFIRM_EXPIRED, alert=True)     # в том числе повторное нажатие
+        return
+    as_gif = output == "gif"
+    pending.add(upload_id, item.user_id, animation=as_gif, needs_truncate=False, output=output,
+                send_animation=as_gif)                           # "gif": правила анимации Backend (animation=true)
+    await _ack(query)
+    await _say(status, texts.MODE_QUESTION, _mode_keyboard(upload_id))
+
+
 @router.callback_query(F.data.startswith("mode:"))
 async def on_mode_choice(query: CallbackQuery, bot: Bot, backend: BackendClient, pending: PendingConfirmations,
                          guard: ChatGuard) -> None:
@@ -139,7 +173,7 @@ async def on_mode_choice(query: CallbackQuery, bot: Bot, backend: BackendClient,
     # peek -> acquire -> take выполняются без await между ними (см. on_gif_confirmation). Если чат занят,
     # запись остаётся, и кнопку можно нажать ещё раз; повторное нажатие после take получает "запрос устарел".
     item = pending.peek(upload_id, user_id)
-    if item is None or item.mode is not None:                    # устарел, чужой или режим уже выбран
+    if item is None or item.mode is not None or item.awaiting_output:   # устарел, чужой, режим выбран или нет способа вывода
         await _ack(query, texts.CONFIRM_EXPIRED, alert=True)
         return
     if not guard.acquire(chat_id):
@@ -156,10 +190,11 @@ async def on_mode_choice(query: CallbackQuery, bot: Bot, backend: BackendClient,
             limit = item.truncate_seconds or DEFAULT_TRUNCATE_SECONDS
         else:
             limit = await _run_job(status, backend, upload_id, mode=mode, animation=item.animation,
-                                   confirm_truncate=False)
+                                   confirm_truncate=False, keep_audio=item.output != "gif",
+                                   send_animation=item.send_animation)
         if limit is not None:                                    # задача ещё не создана: ждём ответа об обрезке
             pending.add(upload_id, user_id, animation=item.animation, needs_truncate=True, mode=mode,
-                        truncate_seconds=limit)
+                        truncate_seconds=limit, output=item.output, send_animation=item.send_animation)
             await _say(status, texts.confirm_question(limit), _confirm_keyboard(upload_id, limit))
     finally:
         guard.release(chat_id)
@@ -204,7 +239,8 @@ async def on_gif_confirmation(query: CallbackQuery, bot: Bot, backend: BackendCl
         return
     try:
         await _ack(query)
-        await _run_job(status, backend, upload_id, mode=item.mode, animation=item.animation, confirm_truncate=True)
+        await _run_job(status, backend, upload_id, mode=item.mode, animation=item.animation, confirm_truncate=True,
+                       keep_audio=item.output != "gif", send_animation=item.send_animation)
     finally:
         guard.release(chat_id)
 
@@ -238,10 +274,19 @@ async def _intake(message: Message, bot: Bot, backend: BackendClient, pending: P
         as_animation = animation and upload.get("format") == "mp4"
         seconds = upload.get("max_processing_seconds") or DEFAULT_TRUNCATE_SECONDS
         needs_truncate = bool(upload.get("requires_confirmation"))
+        # Обычный MP4 (видео или документ; не Telegram-анимация) сначала спрашивает способ вывода. Исходные GIF
+        # и Telegram-анимации выбора не получают: результат - MP4 без звука, отправляется как Telegram Animation.
+        is_regular_mp4 = (not as_animation and upload.get("format") == "mp4"
+                          and upload.get("file_type") == "video")
+        send_animation = as_animation or upload.get("file_type") == "animation"
         pending.add(upload["upload_id"], message.from_user.id if message.from_user else chat_id,
                     animation=as_animation, needs_truncate=needs_truncate,
-                    truncate_seconds=seconds if needs_truncate else None)
-        await _say(status, texts.MODE_QUESTION, _mode_keyboard(upload["upload_id"]))
+                    truncate_seconds=seconds if needs_truncate else None,
+                    awaiting_output=is_regular_mp4, send_animation=send_animation)
+        if is_regular_mp4:
+            await _say(status, texts.OUTPUT_QUESTION, _output_keyboard(upload["upload_id"]))
+        else:
+            await _say(status, texts.MODE_QUESTION, _mode_keyboard(upload["upload_id"]))
     except Exception:
         logger.exception("Непредвиденная ошибка обработки файла")
         try:
@@ -277,7 +322,7 @@ async def _download_and_upload(bot: Bot, backend: BackendClient, status: Message
 
 
 async def _run_job(status: Message, backend: BackendClient, upload_id: str, *, mode: str, confirm_truncate: bool,
-                   animation: bool = False) -> float | None:
+                   animation: bool = False, keep_audio: bool = True, send_animation: bool = False) -> float | None:
     """POST /jobs -> опрос статуса -> результат пользователю.
 
     Возвращает None, если обработка выполнена или завершилась сообщением об ошибке. Возвращает лимит в секундах,
@@ -285,7 +330,7 @@ async def _run_job(status: Message, backend: BackendClient, upload_id: str, *, m
     должен задать вопрос пользователю. Так MP4-анимация без заранее известной длительности попадает под правило 5 секунд.
     """
     try:
-        job = await backend.create_job(upload_id, mode=mode, keep_audio=True, confirm_truncate=confirm_truncate,
+        job = await backend.create_job(upload_id, mode=mode, keep_audio=keep_audio, confirm_truncate=confirm_truncate,
                                        animation=animation)
     except BackendError as err:
         if err.code == "truncation_required" and not confirm_truncate:
@@ -305,7 +350,7 @@ async def _run_job(status: Message, backend: BackendClient, upload_id: str, *, m
         logger.info("Задача %s завершилась ошибкой: %s", job_id, final.get("error_code"))
         await _say(status, texts.job_error_text(final.get("error_code")))
         return None
-    await _deliver(status, backend, job_id)
+    await _deliver(status, backend, job_id, send_animation=send_animation)
     return None
 
 
@@ -338,7 +383,7 @@ async def _wait_for_job(backend: BackendClient, status: Message, job_id: str) ->
     return None
 
 
-async def _deliver(status: Message, backend: BackendClient, job_id: str) -> None:
+async def _deliver(status: Message, backend: BackendClient, job_id: str, *, send_animation: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="ascii_bot_") as tmp:
         dest = Path(tmp) / "result"
         try:
@@ -349,7 +394,9 @@ async def _deliver(status: Message, backend: BackendClient, job_id: str) -> None
                        else texts.backend_error_text(err.code))
             return
         try:
-            if media_type == "video/mp4":
+            if media_type == "video/mp4" and send_animation:     # результат без звука: GIF-сценарии
+                await status.answer_animation(FSInputFile(dest, filename="ascii.mp4"))
+            elif media_type == "video/mp4":
                 await status.answer_video(FSInputFile(dest, filename="ascii.mp4"), supports_streaming=True)
             else:       # PNG отправляется документом: без сжатия и ограничений sendPhoto на размер и пропорции
                 await status.answer_document(FSInputFile(dest, filename="ascii.png"))
