@@ -110,9 +110,28 @@ def convert_frame(
     return image, idx
 
 
+def fit_output_size(width: int, height: int, max_side: int | None) -> tuple[int, int]:
+    """Размер кадра GIF-анимации: пропорциональное уменьшение до max_side по большей стороне.
+
+    Без ограничения или если кадр уже помещается, размер не меняется. Результат всегда с чётными сторонами
+    (требование yuv420p), меньшая сторона округляется до ближайшего чётного числа)."""
+    if not max_side or max(width, height) <= max_side:
+        return width, height
+    long_side = max(2, max_side // 2 * 2)
+    scale = long_side / max(width, height)
+    if width >= height:
+        return long_side, max(2, round(height * scale / 2) * 2)
+    return max(2, round(width * scale / 2) * 2), long_side
+
+
+def output_size(grid: GridLayout, cfg: EngineConfig) -> tuple[int, int]:
+    """Итоговый размер кадра анимации с учётом cfg.frame_max_side. Им же создаётся кодировщик."""
+    return fit_output_size(grid.out_w, grid.out_h, cfg.frame_max_side)
+
+
 def plan_animation(
     first: Image.Image, cfg: EngineConfig, max_pixels: int, log: Callable[[str], None] | None = None,
-    fixed_density: bool = False,
+    fixed_density: bool = False, max_side: int | None = None,
 ) -> tuple[EngineConfig, GridLayout, GlyphSet, float]:
     """Параметры для всей анимации - один раз, по первому кадру.
 
@@ -123,8 +142,12 @@ def plan_animation(
     fixed_density=True: постоянная сетка режима (photo_cols колонок: Standard 75, Detailed 150, шрифт 16 px,
     не больше ширина кадра // min_src_px_per_cell), как у фотографий, а не детальность кадра - так
     планируются MP4 и GIF->MP4.
+
+    max_side (только GIF-анимации): готовый кадр пропорционально уменьшается, чтобы большая сторона не превышала
+    max_side (Telegram Android считает анимацию больше 1280 px обычным видео). Сетка, число колонок, шрифт и
+    глифы не меняются - уменьшается только итоговое изображение кадра (см. render_frame и output_size).
     """
-    acfg = replace(cfg, max_output_pixels=max_pixels)
+    acfg = replace(cfg, max_output_pixels=max_pixels, frame_max_side=max_side)
     font_file = resolve_font_path(acfg.font_path)
     stats = analyze(first, acfg)
     grid, font_px, decision = plan_grid_explained(stats, acfg, font_file, fixed_density)
@@ -134,6 +157,10 @@ def plan_animation(
             f"порог чёрного {stats.black_threshold:.0f}/255")
         for line in describe_plan(acfg, grid, decision):
             log(line)
+        out = output_size(grid, acfg)
+        if out != (grid.out_w, grid.out_h):
+            log(f"      кадр GIF-анимации {grid.out_w}x{grid.out_h} уменьшается до {out[0]}x{out[1]} "
+                f"(максимум {max_side} px по большей стороне, пропорции сохраняются)")
     return acfg, grid, glyphs, stats.black_threshold
 
 
@@ -142,6 +169,9 @@ def render_frame(
 ) -> Image.Image:
     """Кадр анимации: та же обработка, что у фотографии, но без повторного анализа кадра."""
     image, _ = convert_frame(img, black_threshold, grid, glyphs, cfg)
+    size = output_size(grid, cfg)                      # только GIF-анимации: cfg.frame_max_side задаёт plan_animation
+    if size != image.size:
+        image = image.resize(size, Image.LANCZOS)
     return image
 
 

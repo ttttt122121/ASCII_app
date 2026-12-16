@@ -114,6 +114,9 @@ class EngineConfig:
     anim_gif_memory_budget: int = 900_000_000  # байт: все кадры GIF Pillow держит в памяти до записи
     gif_max_fps: float = 20.0                  # частота GIF при конвертации из видео
     gif_max_seconds: float = 5.0               # максимальная длительность выходного GIF (GIF -> MP4 и MP4 -> GIF)
+    gif_max_frame_side: int = 1280             # GIF-анимации (MP4 без звука для Telegram Animation): максимум пикселей по большей
+                                               # стороне кадра; Telegram Android показывает анимацию больше 1280 px как обычное видео
+    frame_max_side: int | None = None          # служебное: ставит plan_animation для GIF-анимаций; None - кадр не ограничивается
     mp4_crf: int = 18
     mp4_preset: str = "medium"
     workers: int = 0                           # потоков обработки кадров: 0 = авто (до 4)

@@ -32,7 +32,7 @@ import numpy as np
 from PIL import Image
 
 from .config import STANDARD, EngineConfig, config_for_mode, output_tag
-from .pipeline import plan_animation, render_frame
+from .pipeline import output_size, plan_animation, render_frame
 
 Log = Callable[[str], None]
 
@@ -831,7 +831,10 @@ def _video_to_mp4(info: VideoInfo, cfg: EngineConfig, tmp: Path, keep_audio: boo
         frames = dec.frames()
         first = _first_frame(frames)
         log("[1/2] Планирование сетки по первому кадру")
-        acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels, log, fixed_density=True)
+        # ограничение кадра 1280 px действует только для GIF-анимации (limit_seconds задан), обычное видео не меняется
+        acfg, grid, glyphs, black_thr = plan_animation(
+            first, cfg, cfg.anim_mp4_max_pixels, log, fixed_density=True,
+            max_side=cfg.gif_max_frame_side if limit_seconds is not None else None)
 
         log("[2/2] Обработка кадров")
         progress = _Progress(cap or info.frames, log, "кадры")
@@ -842,7 +845,7 @@ def _video_to_mp4(info: VideoInfo, cfg: EngineConfig, tmp: Path, keep_audio: boo
         source = chain([first], frames)
         if cap is not None:
             source = islice(source, cap)                          # остальное не обрабатывается
-        with _Encoder(info, grid.out_w, grid.out_h, tmp, keep_audio, acfg) as enc:
+        with _Encoder(info, *output_size(grid, acfg), tmp, keep_audio, acfg) as enc:
             for data in _ordered_map(work, source, _worker_count(acfg)):
                 enc.write(data)
                 progress.tick()
@@ -931,7 +934,7 @@ def convert_gif_to_mp4(path: Path, cfg: EngineConfig | None = None, log: Log = p
 
             log("[1/2] Планирование сетки по первому кадру")
             acfg, grid, glyphs, black_thr = plan_animation(first, cfg, cfg.anim_mp4_max_pixels, log,
-                                                           fixed_density=True)
+                                                           fixed_density=True, max_side=cfg.gif_max_frame_side)
 
             def frames() -> Iterator[tuple[Image.Image, int]]:
                 for i in range(m):
@@ -946,7 +949,7 @@ def convert_gif_to_mp4(path: Path, cfg: EngineConfig | None = None, log: Log = p
             info = VideoInfo(path=path, ffmpeg=ffmpeg, ffprobe="", width=im.width, height=im.height, fps=fps,
                              frames=sum(repeats), duration=sum(durations) / 1000, has_audio=False,
                              audio_codec=None, vfr=False, vfr_uncertain=False, video_start=0.0, audio_start=0.0)
-            with _Encoder(info, grid.out_w, grid.out_h, tmp, False, acfg) as enc:
+            with _Encoder(info, *output_size(grid, acfg), tmp, False, acfg) as enc:
                 for data, count in _ordered_map(work, frames(), _worker_count(acfg)):
                     for _ in range(count):
                         enc.write(data)

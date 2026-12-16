@@ -288,7 +288,7 @@ class AnimationDensityIntegrationTests(unittest.TestCase):
             out = media.convert_gif_to_mp4(self.gif, make_cfg(mode, self.tmp / name), log.append)
         return out, spy, log
 
-    def assert_constant_grid(self, spy: FrameSpy, frames: int, cols: int):
+    def assert_constant_grid(self, spy: FrameSpy, frames: int, cols: int, max_side: int | None = None):
         self.assertEqual(len(spy.calls), frames)
         first_grid, first_thr, first_size = spy.calls[0]
         for grid, thr, size in spy.calls:
@@ -296,19 +296,21 @@ class AnimationDensityIntegrationTests(unittest.TestCase):
             self.assertEqual(thr, first_thr)                   # и один порог чёрного
             self.assertEqual(size, first_size)                 # поэтому размер кадра постоянный
         self.assertEqual(first_grid.cols, cols)
-        self.assertEqual(first_size, (first_grid.out_w, first_grid.out_h))
+        # размер кадра = сетка; для GIF-анимаций (max_side) большая сторона дополнительно ограничена
+        self.assertEqual(first_size, pipeline.fit_output_size(first_grid.out_w, first_grid.out_h, max_side))
 
     def test_mp4_modes_give_different_grids_with_approved_density(self):
         for animation in (False, True):
             grids = {}
             for mode in (STANDARD, DETAILED):
                 out, spy, log = self.run_video(mode, f"mp4-{mode}-{animation}", animation)
-                self.assert_constant_grid(spy, 20, TARGET[mode])
+                self.assert_constant_grid(spy, 20, TARGET[mode], 1280 if animation else None)
                 self.assertEqual(grid_cols(log), TARGET[mode])
                 stream = video_stream(out)
                 self.assertEqual(stream["nb_frames"], "20")
                 grid = spy.calls[0][0]
-                self.assertIn(int(stream["width"]), (grid.out_w, grid.out_w + 1))   # чётные размеры добиваются
+                width = pipeline.fit_output_size(grid.out_w, grid.out_h, 1280 if animation else None)[0]
+                self.assertIn(int(stream["width"]), (width, width + 1))     # чётные размеры добиваются
                 grids[mode] = grid
             self.assertEqual((grids[STANDARD].cols, grids[DETAILED].cols), (75, 150))
             self.assertGreater(grids[DETAILED].cols * grids[DETAILED].rows,
@@ -324,7 +326,7 @@ class AnimationDensityIntegrationTests(unittest.TestCase):
         grids = {}
         for mode in (STANDARD, DETAILED):
             out, spy, log = self.run_gif(mode, f"gif-{mode}")
-            self.assert_constant_grid(spy, 6, expected_cols(mode, 160))
+            self.assert_constant_grid(spy, 6, expected_cols(mode, 160), 1280)
             self.assertEqual(grid_cols(log), expected_cols(mode, 160))
             stream = video_stream(out)
             self.assertEqual((stream["codec_name"], stream["nb_frames"]), ("h264", "6"))
