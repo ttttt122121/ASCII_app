@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from engine.service import ConversionService
 
 from .config import Settings
+from .convert_process import ProcessConverter
 from .jobs import JobStore
 from .routes import router
 from .worker import Worker
@@ -31,7 +32,8 @@ def create_app(settings: Settings | None = None, *, run_worker: bool = True) -> 
         app.state.conversion_service = ConversionService(settings.output_root, log=logger.debug)
         app.state.job_store = JobStore(settings.database_path)
         app.state.job_store.init()
-        worker = Worker(app.state.job_store, app.state.conversion_service, settings.upload_root)
+        converter = ProcessConverter(settings.output_root, settings.job_timeout_seconds)
+        worker = Worker(app.state.job_store, converter, settings.upload_root)
         app.state.worker = worker
         if run_worker:
             worker.start()                  # сначала running от прошлого процесса -> failed, затем поток обработки
