@@ -383,6 +383,25 @@ async def _wait_for_job(backend: BackendClient, status: Message, job_id: str) ->
     return None
 
 
+def _diag_media(name: str, obj: object) -> str:
+    """ВРЕМЕННАЯ диагностика: тип и технические поля медиа-объекта ответа Telegram (без file_id и содержимого)."""
+    if obj is None:
+        return f"{name}=None"
+    fields = {k: getattr(obj, k, None) for k in ("mime_type", "width", "height", "duration", "file_size")}
+    return f"{name}={type(obj).__name__}({', '.join(f'{k}={v}' for k, v in fields.items())})"
+
+
+def _diag_reply(label: str, job_id: str, sent: object) -> None:
+    """ВРЕМЕННАЯ диагностика: что Telegram вернул в Message после отправки. Любая ошибка здесь не влияет на работу."""
+    try:
+        logger.info("DIAG reply %s job=%s message_id=%s %s %s %s", label, job_id, getattr(sent, "message_id", None),
+                    _diag_media("animation", getattr(sent, "animation", None)),
+                    _diag_media("video", getattr(sent, "video", None)),
+                    _diag_media("document", getattr(sent, "document", None)))
+    except Exception:
+        logger.warning("DIAG: не удалось описать ответ Telegram")
+
+
 async def _deliver(status: Message, backend: BackendClient, job_id: str, *, send_animation: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="ascii_bot_") as tmp:
         dest = Path(tmp) / "result"
@@ -394,10 +413,15 @@ async def _deliver(status: Message, backend: BackendClient, job_id: str, *, send
                        else texts.backend_error_text(err.code))
             return
         try:
+            logger.info("DIAG deliver job=%s send_animation=%s media_type=%s size_bytes=%s filename=%s", job_id,
+                        send_animation, media_type, dest.stat().st_size if dest.exists() else None,
+                        "ascii.mp4" if media_type == "video/mp4" else "ascii.png")      # ВРЕМЕННО
             if media_type == "video/mp4" and send_animation:     # результат без звука: GIF-сценарии
-                await status.answer_animation(FSInputFile(dest, filename="ascii.mp4"))
+                sent = await status.answer_animation(FSInputFile(dest, filename="ascii.mp4"))
+                _diag_reply("answer_animation", job_id, sent)                           # ВРЕМЕННО
             elif media_type == "video/mp4":
-                await status.answer_video(FSInputFile(dest, filename="ascii.mp4"), supports_streaming=True)
+                sent = await status.answer_video(FSInputFile(dest, filename="ascii.mp4"), supports_streaming=True)
+                _diag_reply("answer_video", job_id, sent)                               # ВРЕМЕННО
             else:       # PNG отправляется документом: без сжатия и ограничений sendPhoto на размер и пропорции
                 await status.answer_document(FSInputFile(dest, filename="ascii.png"))
         except TelegramAPIError:
