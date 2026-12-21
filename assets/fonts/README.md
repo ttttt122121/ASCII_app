@@ -1,7 +1,7 @@
 # Шрифт
 
-Основной рендеринг использует только **Consolas Bold** (файл `consolab.ttf`),
-как в референсе (`pygame.font.SysFont("consolas", ..., bold=True)`).
+Основной рендеринг использует только **Consolas Bold** (файл `consolab.ttf`);
+шрифт подключается через Pillow (`PIL.ImageFont.truetype`).
 
 ## Где его берёт движок
 

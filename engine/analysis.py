@@ -147,9 +147,3 @@ def plan_grid_explained(stats: ImageStats, cfg: EngineConfig, font_file: Path,
                                     font_initial, font_px, cols, cfg.max_output_pixels, fixed_grid)
             return grid, font_px, decision
         cols = max(8, int(cols * 0.95))
-
-
-def plan_grid(stats: ImageStats, cfg: EngineConfig, font_file: Path) -> tuple[GridLayout, int]:
-    """Сетка и размер шрифта (без объяснения; см. plan_grid_explained)."""
-    grid, font_px, _ = plan_grid_explained(stats, cfg, font_file)
-    return grid, font_px

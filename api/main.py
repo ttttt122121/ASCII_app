@@ -19,11 +19,6 @@ from .worker import Worker
 logger = logging.getLogger("ascii_api")
 
 
-def get_conversion_service(request: Request) -> ConversionService:
-    """Зависимость FastAPI для будущих endpoint'ов: Depends(get_conversion_service)."""
-    return request.app.state.conversion_service
-
-
 def create_app(settings: Settings | None = None, *, run_worker: bool = True) -> FastAPI:
     """run_worker=False создаёт приложение без фонового Worker (задачи остаются в queued); нужен только тестам."""
     settings = settings or Settings.from_env()

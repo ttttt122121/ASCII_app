@@ -2,7 +2,7 @@
 
 Не содержит алгоритмов обработки: только определяет тип входного файла, проверяет ограничения,
 выбирает готовую функцию движка (pipeline.run, media.convert_gif_to_mp4, media.convert_video)
-и возвращает ConversionResult. Консоль, input() и main.py не используются.
+и возвращает ConversionResult. Консоль и input() не используются.
 
 Пример:
     service = ConversionService(Path("jobs"))
