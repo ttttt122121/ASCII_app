@@ -214,7 +214,8 @@ class JobApiTests(unittest.TestCase):
         with closing(sqlite3.connect(self.settings.database_path)) as conn:
             columns = [row[1] for row in conn.execute("PRAGMA table_info(jobs)")]
         self.assertEqual(columns, ["job_id", "upload_id", "status", "file_type", "format", "mode", "keep_audio",
-                                   "confirm_truncate", "created_at", "updated_at", "result_path", "error_code"])
+                                   "confirm_truncate", "created_at", "updated_at", "result_path", "error_code",
+                                   "finished_at", "result_deleted_at"])
 
 
 class JobStoreAndSettingsTests(unittest.TestCase):
@@ -597,7 +598,7 @@ class WorkerEndToEndTests(unittest.TestCase):
             stored = JobStore(settings.database_path).get(job_id)
             result = Path(stored.result_path)
             self.assertTrue(result.is_file(), result)
-            self.assertEqual(result.parent, settings.output_root / job_id)
+            self.assertEqual(result.parent.resolve(), (settings.output_root / job_id).resolve())
 
             download = client.get(f"/jobs/{job_id}/result")
             self.assertEqual(download.status_code, 200)

@@ -34,9 +34,12 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at       TEXT NOT NULL,          -- UTC, ISO 8601
     updated_at       TEXT NOT NULL,
     result_path      TEXT,
-    error_code       TEXT
+    error_code       TEXT,
+    finished_at      TEXT,                   -- UTC: когда задача стала completed/failed (отсчёт сроков хранения файлов)
+    result_deleted_at TEXT                   -- UTC: когда файлы задачи удалены очисткой (запись остаётся)
 )
 """
+_NEW_COLUMNS = ("finished_at", "result_deleted_at")     # добавляются в базы, созданные до появления очистки файлов
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,13 @@ class Job:
     updated_at: str
     result_path: str | None
     error_code: str | None
+    finished_at: str | None = None
+    result_deleted_at: str | None = None
+
+    @property
+    def finish_time(self) -> str:
+        """Момент завершения; у записей старой базы finished_at нет - берётся updated_at."""
+        return self.finished_at or self.updated_at
 
 
 def _now() -> str:
@@ -64,7 +74,9 @@ def _job(row: sqlite3.Row) -> Job:
                format=row["format"], mode=row["mode"],
                keep_audio=None if row["keep_audio"] is None else bool(row["keep_audio"]),
                confirm_truncate=bool(row["confirm_truncate"]), created_at=row["created_at"],
-               updated_at=row["updated_at"], result_path=row["result_path"], error_code=row["error_code"])
+               updated_at=row["updated_at"], result_path=row["result_path"], error_code=row["error_code"],
+               finished_at=row["finished_at"] if "finished_at" in row.keys() else None,
+               result_deleted_at=row["result_deleted_at"] if "result_deleted_at" in row.keys() else None)
 
 
 class JobStore:
@@ -77,10 +89,16 @@ class JobStore:
         return conn
 
     def init(self) -> None:
-        """Создаёт директорию базы и таблицу (если их ещё нет). Существующие записи не затрагиваются."""
+        """Создаёт директорию базы и таблицу (если их ещё нет), добавляет недостающие колонки в старую базу.
+        Существующие записи не затрагиваются."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn, conn:
             conn.execute(_SCHEMA)
+            have = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+            for column in _NEW_COLUMNS:
+                if column not in have:
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_upload_id ON jobs (upload_id)")
 
     def create(self, *, upload_id: str, file_type: str, format: str, mode: str, keep_audio: bool | None,
                confirm_truncate: bool) -> Job:
@@ -100,6 +118,25 @@ class JobStore:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         return _job(row) if row else None
+
+    def for_upload(self, upload_id: str) -> list[Job]:
+        """Все задачи, созданные для этой загрузки (в любом статусе)."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM jobs WHERE upload_id = ?", (upload_id,)).fetchall()
+        return [_job(row) for row in rows]
+
+    def pending_cleanup(self) -> list[Job]:
+        """Завершённые задачи (не queued/running), файлы которых ещё не удалены очисткой."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM jobs WHERE status NOT IN (?, ?) AND result_deleted_at IS NULL",
+                                (STATUS_QUEUED, STATUS_RUNNING)).fetchall()
+        return [_job(row) for row in rows]
+
+    def mark_files_deleted(self, job_id: str) -> bool:
+        """Запоминает, что файлы завершённой задачи удалены. Запись задачи остаётся в базе."""
+        with closing(self._connect()) as conn, conn:
+            return conn.execute("UPDATE jobs SET result_deleted_at = ? WHERE job_id = ? AND status NOT IN (?, ?)",
+                                (_now(), job_id, STATUS_QUEUED, STATUS_RUNNING)).rowcount > 0
 
     def claim_next(self) -> Job | None:
         """Атомарно забирает самую раннюю задачу queued и переводит её в running; None, если очереди нет.
@@ -137,14 +174,17 @@ class JobStore:
 
     def _finish(self, job_id: str, status: str, result_path: str | None, error_code: str | None) -> bool:
         with closing(self._connect()) as conn, conn:
+            now = _now()
             return conn.execute(
-                "UPDATE jobs SET status = ?, result_path = ?, error_code = ?, updated_at = ? "
+                "UPDATE jobs SET status = ?, result_path = ?, error_code = ?, updated_at = ?, finished_at = ? "
                 "WHERE job_id = ? AND status = ?",
-                (status, result_path, error_code, _now(), job_id, STATUS_RUNNING)).rowcount > 0
+                (status, result_path, error_code, now, now, job_id, STATUS_RUNNING)).rowcount > 0
 
     def fail_interrupted(self) -> int:
         """Все running (остались от прошлого процесса) -> failed с кодом worker_interrupted; возвращает их число.
         Вызывать только при старте, пока Worker ещё не запущен. Автоматического перезапуска нет."""
         with closing(self._connect()) as conn, conn:
-            return conn.execute("UPDATE jobs SET status = ?, error_code = ?, updated_at = ? WHERE status = ?",
-                                (STATUS_FAILED, ERROR_WORKER_INTERRUPTED, _now(), STATUS_RUNNING)).rowcount
+            now = _now()
+            return conn.execute(
+                "UPDATE jobs SET status = ?, error_code = ?, updated_at = ?, finished_at = ? WHERE status = ?",
+                (STATUS_FAILED, ERROR_WORKER_INTERRUPTED, now, now, STATUS_RUNNING)).rowcount

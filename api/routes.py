@@ -17,6 +17,7 @@ from engine.media import GIF_WARN_TOLERANCE
 
 from . import uploads
 from .jobs import JOB_STATUSES, STATUS_COMPLETED, STATUS_FAILED, Job
+from .storage import InsufficientStorage
 from .uploads import UploadError
 
 logger = logging.getLogger("ascii_api")
@@ -57,10 +58,15 @@ def _error(status: int, code: str, message: str, details: dict | None = None) ->
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message, "details": details or {}}})
 
 
+def _storage_full() -> JSONResponse:
+    return _error(507, "insufficient_storage", "На сервере недостаточно свободного места. Попробуйте позже.")
+
+
 @router.post(
     "/uploads", response_model=UploadResponse, openapi_extra=_MULTIPART_FILE,
     responses={400: {"model": ErrorResponse, "description": "Повреждённый файл, неподдерживаемый формат или некорректный запрос"},
                413: {"model": ErrorResponse, "description": "Превышен лимит размера"},
+               507: {"model": ErrorResponse, "description": "На сервере недостаточно места (insufficient_storage)"},
                422: {"model": ErrorResponse, "description": "Файл не соответствует ограничениям (длительность, размер кадра) или нет поля file"},
                500: {"model": ErrorResponse, "description": "Внутренняя ошибка сохранения или проверки"}},
 )
@@ -73,6 +79,12 @@ async def create_upload(request: Request):
     declared = request.headers.get("content-length", "")
     if declared.isdigit() and int(declared) > uploads.LIMITS.max_body_bytes:        # слишком большое тело не читаем вовсе
         return _error(413, "file_too_large", "Запрос слишком большой.", {"max_bytes": uploads.LIMITS.max_body_bytes})
+
+    try:             # место проверяется до чтения тела: при нехватке файл не принимается вовсе
+        await asyncio.to_thread(request.app.state.storage.ensure_upload_space,
+                                int(declared) if declared.isdigit() else uploads.LIMITS.max_body_bytes)
+    except InsufficientStorage:
+        return _storage_full()
 
     upload_id = uuid.uuid4().hex
     tmp = None
@@ -158,6 +170,10 @@ async def create_job(body: JobCreateRequest, request: Request):
     и настоящего GIF) `animation` игнорируется.
     """
     state = request.app.state
+    try:
+        await asyncio.to_thread(state.storage.ensure_job_space)
+    except InsufficientStorage:
+        return _storage_full()
     found = await asyncio.to_thread(uploads.find_upload, state.settings.upload_root, body.upload_id)
     if found is None:
         return _error(404, "upload_not_found", "Загрузка не найдена.", {"upload_id": body.upload_id})
@@ -184,15 +200,23 @@ async def create_job(body: JobCreateRequest, request: Request):
                       "Для обработки первой части передайте confirm_truncate=true.",
                       {"source_seconds": info.duration_seconds, "limit_seconds": limit})
 
+    def create_if_upload_exists() -> Job | None:
+        # Под общей блокировкой с очисткой: загрузку не удалят между проверкой файла и записью задачи.
+        with state.storage.lock:
+            if uploads.find_upload(state.settings.upload_root, body.upload_id) is None:
+                return None
+            return state.job_store.create(
+                upload_id=body.upload_id, file_type=info.file_type, format=info.format, mode=body.mode,
+                keep_audio=body.keep_audio if info.file_type == "video" else None,
+                confirm_truncate=info.requires_confirmation)
+
     try:
-        job = await asyncio.to_thread(
-            state.job_store.create, upload_id=body.upload_id, file_type=info.file_type, format=info.format,
-            mode=body.mode,
-            keep_audio=body.keep_audio if info.file_type == "video" else None,
-            confirm_truncate=info.requires_confirmation)
+        job = await asyncio.to_thread(create_if_upload_exists)
     except Exception:
         logger.exception("Не удалось сохранить задачу")
         return _error(500, "storage_error", "Не удалось сохранить задачу. Попробуйте позже.")
+    if job is None:
+        return _error(404, "upload_not_found", "Загрузка не найдена.", {"upload_id": body.upload_id})
     logger.info("Создана задача %s (%s, %s)", job.job_id, job.file_type, job.mode)
     return _job_response(job)
 

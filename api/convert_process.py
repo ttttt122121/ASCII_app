@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -26,10 +27,12 @@ from engine.service import ConversionError, ConversionResult, ConversionService,
 
 logger = logging.getLogger("ascii_api")
 
+WORK_DIR_NAME = ".work"          # внутри корня задач: служебные файлы процессов; чистит api.storage
 ERROR_TIMEOUT = "job_timeout"
 ERROR_INTERNAL = "internal_error"
 ORPHAN_GRACE_SECONDS = 30.0      # запас самозавершения дочернего процесса, если Backend уже не может его остановить
 LOG_TAIL_BYTES = 4000
+_JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _group_options() -> dict:
@@ -120,7 +123,14 @@ class ProcessConverter:
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PROJECT_ROOT), env.get("PYTHONPATH"))))
 
-        with tempfile.TemporaryDirectory(prefix="ascii_job_", ignore_cleanup_errors=True) as tmp:
+        # Служебные файлы лежат в корне задач и носят имя задачи: после аварийного завершения Backend их находит очистка.
+        work_dir = self._root / WORK_DIR_NAME
+        try:
+            work_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ConversionError("io_error", f"Не удалось создать рабочий каталог: {exc}") from exc
+        prefix = f"{job_id}_" if _JOB_ID.fullmatch(job_id) else "ascii_job_"
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=work_dir, ignore_cleanup_errors=True) as tmp:
             result_file, log_file = Path(tmp) / "result.json", Path(tmp) / "convert.log"
             request = json.dumps({
                 "input_path": str(Path(input_path).resolve()), "output_root": str(self._root), "mode": mode,
