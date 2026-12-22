@@ -14,6 +14,7 @@ from engine.service import ConversionService
 from .config import Settings
 from .convert_process import ProcessConverter
 from .jobs import JobStore
+from .limits import Limits
 from .routes import router
 from .storage import StorageManager
 from .worker import Worker
@@ -30,6 +31,7 @@ def create_app(settings: Settings | None = None, *, run_worker: bool = True) -> 
         logging.basicConfig(level=settings.logging_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
         # Создание сервиса ничего не обрабатывает и не требует FFmpeg/шрифта: они проверяются при конвертации.
         app.state.settings = settings
+        app.state.limits = Limits(settings.max_concurrent_uploads, settings.max_concurrent_downloads)
         app.state.conversion_service = ConversionService(settings.output_root, log=logger.debug)
         app.state.job_store = JobStore(settings.database_path)
         app.state.job_store.init()

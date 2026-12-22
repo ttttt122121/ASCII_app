@@ -26,9 +26,28 @@ ASCII_API_CLEANUP_INTERVAL_SECONDS - пауза между проходами о
 ASCII_API_MIN_FREE_DISK_MB      - минимум свободного места на диске в мегабайтах (по умолчанию 1024).
 ASCII_API_MAX_STORAGE_MB        - максимум суммарного размера управляемых файлов (загрузки и результаты) в мегабайтах
                          (по умолчанию 2048).
+
+Защита от перегрузки (целые числа от 1; при неверном значении приложение не стартует):
+ASCII_API_MAX_PENDING_JOBS      - максимум активных задач (queued + running) (по умолчанию 10, не больше 1000).
+                         При превышении POST /jobs отвечает 429 queue_full с заголовком Retry-After.
+ASCII_API_MAX_JOBS_PER_UPLOAD   - максимум активных задач (queued + running) для одной загрузки (по умолчанию 2,
+                         не больше 100). При превышении - 429 too_many_jobs.
+ASCII_API_MAX_CONCURRENT_UPLOADS - сколько запросов POST /uploads обрабатывается одновременно (по умолчанию 2, не больше 64).
+                         Лишние сразу получают 429 upload_busy (тело не читается).
+ASCII_API_MAX_CONCURRENT_DOWNLOADS - сколько результатов отдаётся одновременно (по умолчанию 4, не больше 64).
+                         Лишние запросы GET /jobs/{id}/result получают 429 download_busy.
+Конвертации всегда выполняются строго по одной (один Worker); число Worker настройкой не меняется.
+
+Адрес запуска (только для `python -m api`; Backend предназначен для Telegram-бота на том же сервере):
+ASCII_API_HOST       - адрес, на котором слушает Backend (по умолчанию 127.0.0.1). Не локальный адрес (например 0.0.0.0)
+                         запрещён, пока не задано ASCII_API_ALLOW_PUBLIC_HOST=1.
+ASCII_API_PORT       - порт (по умолчанию 8000).
+ASCII_API_ALLOW_PUBLIC_HOST - 1/true/yes: явно разрешить не локальный адрес (по умолчанию выключено; у API нет авторизации).
+При запуске `uvicorn api.main:app` без --host uvicorn тоже слушает только 127.0.0.1: --host 0.0.0.0 не указывать.
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import os
@@ -54,6 +73,16 @@ _NUMERIC: dict[str, tuple[str, bool, float]] = {
     "max_storage_mb": ("мегабайт", True, 1e7),
 }
 
+# Целочисленные настройки: поле -> (минимум, максимум). Имя переменной - ASCII_API_<ПОЛЕ>.
+_INTEGERS: dict[str, tuple[int, int]] = {
+    "max_pending_jobs": (1, 1000),
+    "max_jobs_per_upload": (1, 100),
+    "max_concurrent_uploads": (1, 64),
+    "max_concurrent_downloads": (1, 64),
+}
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8000
+
 
 class SettingsError(ValueError):
     """Недопустимое значение переменной окружения; сообщение называет переменную и допустимые значения."""
@@ -78,6 +107,10 @@ class Settings:
     cleanup_interval_seconds: float = 60.0
     min_free_disk_mb: float = 1024.0
     max_storage_mb: float = 2048.0
+    max_pending_jobs: int = 10
+    max_jobs_per_upload: int = 2
+    max_concurrent_uploads: int = 2
+    max_concurrent_downloads: int = 4
 
     def __post_init__(self) -> None:
         for name, (_, allow_zero, maximum) in _NUMERIC.items():
@@ -85,6 +118,11 @@ class Settings:
             if not (math.isfinite(value) and (0 <= value if allow_zero else 0 < value) and value <= maximum):
                 bound = f"число от 0 до {maximum:g}" if allow_zero else f"число больше 0 и не больше {maximum:g}"
                 raise SettingsError(f"{ENV_PREFIX}{name.upper()}: допустимо {bound}, получено {value!r}.")
+        for name, (low, high) in _INTEGERS.items():
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise SettingsError(f"{ENV_PREFIX}{name.upper()}: допустимо целое число от {low} до {high}, "
+                                    f"получено {value!r}.")
         if _overlaps(self.output_root, self.upload_root):
             raise SettingsError(f"{ENV_PREFIX}UPLOAD_ROOT и {ENV_PREFIX}OUTPUT_ROOT должны быть разными директориями "
                                 "и не вкладываться друг в друга: загрузки хранятся отдельно от результатов.")
@@ -102,7 +140,7 @@ class Settings:
             raw = env.get(f"{ENV_PREFIX}{name}", "").strip()
             return Path(raw).expanduser().resolve() if raw else default
 
-        numbers: dict[str, float] = {}
+        numbers: dict[str, float | int] = {}
         for name, (unit, _, _) in _NUMERIC.items():
             raw = env.get(f"{ENV_PREFIX}{name.upper()}", "").strip()
             if not raw:
@@ -112,6 +150,15 @@ class Settings:
             except ValueError:
                 raise SettingsError(f"{ENV_PREFIX}{name.upper()}: нужно число {unit}, получено {raw!r}.") from None
 
+        for name in _INTEGERS:
+            raw = env.get(f"{ENV_PREFIX}{name.upper()}", "").strip()
+            if not raw:
+                continue
+            try:
+                numbers[name] = int(raw)            # "2.5", "1e3" и пустые значения не принимаются
+            except ValueError:
+                raise SettingsError(f"{ENV_PREFIX}{name.upper()}: нужно целое число, получено {raw!r}.") from None
+
         return cls(output_root=path_setting("OUTPUT_ROOT", defaults.output_root),
                    upload_root=path_setting("UPLOAD_ROOT", defaults.upload_root),
                    database_path=path_setting("DATABASE_PATH", defaults.database_path), log_level=level, **numbers)
@@ -119,3 +166,33 @@ class Settings:
     @property
     def logging_level(self) -> int:
         return getattr(logging, self.log_level)
+
+
+def is_local_host(host: str) -> bool:
+    """Адрес доступен только с этого же компьютера (loopback)."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def bind_address(environ: dict[str, str] | None = None) -> tuple[str, int]:
+    """(host, port) для запуска `python -m api`. Не локальный адрес без ASCII_API_ALLOW_PUBLIC_HOST=1 - SettingsError."""
+    env = os.environ if environ is None else environ
+    host = env.get(f"{ENV_PREFIX}HOST", "").strip() or DEFAULT_HOST
+    raw_port = env.get(f"{ENV_PREFIX}PORT", "").strip()
+    try:
+        port = int(raw_port) if raw_port else DEFAULT_PORT
+    except ValueError:
+        raise SettingsError(f"{ENV_PREFIX}PORT: нужно целое число от 1 до 65535, получено {raw_port!r}.") from None
+    if not 1 <= port <= 65535:
+        raise SettingsError(f"{ENV_PREFIX}PORT: нужно целое число от 1 до 65535, получено {raw_port!r}.")
+    allow = env.get(f"{ENV_PREFIX}ALLOW_PUBLIC_HOST", "").strip().lower() in ("1", "true", "yes")
+    if not is_local_host(host) and not allow:
+        raise SettingsError(
+            f"{ENV_PREFIX}HOST={host!r}: Backend не имеет авторизации и должен быть доступен только боту на этом же "
+            f"сервере. Используйте {DEFAULT_HOST}; если открытый адрес действительно нужен (например, закрытая сеть "
+            f"или контейнер за брандмауэром), задайте {ENV_PREFIX}ALLOW_PUBLIC_HOST=1.")
+    return host, port

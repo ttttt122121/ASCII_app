@@ -16,7 +16,8 @@ from starlette.requests import ClientDisconnect
 from engine.media import GIF_WARN_TOLERANCE
 
 from . import uploads
-from .jobs import JOB_STATUSES, STATUS_COMPLETED, STATUS_FAILED, Job
+from .jobs import JOB_STATUSES, STATUS_COMPLETED, STATUS_FAILED, Job, JobLimitError, QueueFullError
+from .limits import Slot
 from .storage import InsufficientStorage
 from .uploads import UploadError
 
@@ -58,6 +59,60 @@ def _error(status: int, code: str, message: str, details: dict | None = None) ->
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message, "details": details or {}}})
 
 
+# Через сколько секунд клиенту стоит повторить запрос (заголовок Retry-After и details.retry_after).
+RETRY_AFTER_QUEUE_FULL = 60
+RETRY_AFTER_TOO_MANY_JOBS = 30
+RETRY_AFTER_BUSY = 5
+
+
+def _overloaded(code: str, message: str, retry_after: int, limit: int) -> JSONResponse:
+    """429 в общем формате ошибок API с заголовком Retry-After."""
+    response = _error(429, code, message, {"limit": limit, "retry_after": retry_after})
+    response.headers["Retry-After"] = str(retry_after)
+    return response
+
+
+def _queue_full(limit: int) -> JSONResponse:
+    return _overloaded("queue_full", "Сервер сейчас занят: очередь обработки заполнена. Попробуйте позже.",
+                       RETRY_AFTER_QUEUE_FULL, limit)
+
+
+def _job_limit(err: JobLimitError) -> JSONResponse:
+    if isinstance(err, QueueFullError):
+        return _queue_full(err.limit)
+    return _overloaded("too_many_jobs", "Для этого файла уже создано максимальное число активных задач. "
+                       "Дождитесь их завершения.", RETRY_AFTER_TOO_MANY_JOBS, err.limit)
+
+
+def _upload_busy(limit: int) -> JSONResponse:
+    return _overloaded("upload_busy", "Сервер сейчас принимает максимальное число загрузок. Повторите чуть позже.",
+                       RETRY_AFTER_BUSY, limit)
+
+
+def _download_busy(limit: int) -> JSONResponse:
+    return _overloaded("download_busy", "Сервер сейчас отдаёт максимальное число результатов. Повторите чуть позже.",
+                       RETRY_AFTER_BUSY, limit)
+
+
+class _SlotFileResponse(FileResponse):
+    """FileResponse, который держит слот скачивания, пока ответ отправляется, и освобождает его при любом
+    исходе: успех, обрыв соединения клиентом, отмена запроса, ошибка."""
+
+    def __init__(self, *args, slot: Slot, **kwargs) -> None:
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            slot.release()
+            raise
+        self._slot = slot
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._slot.release()
+
+
 def _storage_full() -> JSONResponse:
     return _error(507, "insufficient_storage", "На сервере недостаточно свободного места. Попробуйте позже.")
 
@@ -67,6 +122,7 @@ def _storage_full() -> JSONResponse:
     responses={400: {"model": ErrorResponse, "description": "Повреждённый файл, неподдерживаемый формат или некорректный запрос"},
                413: {"model": ErrorResponse, "description": "Превышен лимит размера"},
                507: {"model": ErrorResponse, "description": "На сервере недостаточно места (insufficient_storage)"},
+               429: {"model": ErrorResponse, "description": "Слишком много одновременных загрузок (upload_busy), см. Retry-After"},
                422: {"model": ErrorResponse, "description": "Файл не соответствует ограничениям (длительность, размер кадра) или нет поля file"},
                500: {"model": ErrorResponse, "description": "Внутренняя ошибка сохранения или проверки"}},
 )
@@ -75,11 +131,23 @@ async def create_upload(request: Request):
 
     Конвертация не запускается. Для GIF длиннее 5 секунд возвращается `requires_confirmation`: файл при этом сохранён.
     """
-    upload_root = request.app.state.settings.upload_root
     declared = request.headers.get("content-length", "")
     if declared.isdigit() and int(declared) > uploads.LIMITS.max_body_bytes:        # слишком большое тело не читаем вовсе
         return _error(413, "file_too_large", "Запрос слишком большой.", {"max_bytes": uploads.LIMITS.max_body_bytes})
 
+    limits = request.app.state.limits
+    slot = limits.uploads.try_acquire()          # без ожидания: лишняя загрузка отклоняется до чтения тела
+    if slot is None:
+        logger.warning("Загрузка отклонена: заняты все слоты (%d)", limits.uploads.limit)
+        return _upload_busy(limits.uploads.limit)
+    try:
+        return await _receive_upload(request, declared)
+    finally:
+        slot.release()                           # и при ошибке, и при отмене запроса
+
+
+async def _receive_upload(request: Request, declared: str):
+    upload_root = request.app.state.settings.upload_root
     try:             # место проверяется до чтения тела: при нехватке файл не принимается вовсе
         await asyncio.to_thread(request.app.state.storage.ensure_upload_space,
                                 int(declared) if declared.isdigit() else uploads.LIMITS.max_body_bytes)
@@ -155,6 +223,8 @@ def _job_response(job: Job) -> JobResponse:
     responses={404: {"model": ErrorResponse, "description": "Загрузка с таким upload_id не найдена"},
                422: {"model": ErrorResponse, "description": "Некорректные параметры, файл не прошёл проверку "
                                                             "или GIF длиннее лимита без confirm_truncate"},
+               429: {"model": ErrorResponse, "description": "Очередь заполнена (queue_full) или для загрузки уже "
+                                                            "создано максимум активных задач (too_many_jobs), см. Retry-After"},
                500: {"model": ErrorResponse, "description": "Внутренняя ошибка"}},
 )
 async def create_job(body: JobCreateRequest, request: Request):
@@ -170,10 +240,20 @@ async def create_job(body: JobCreateRequest, request: Request):
     и настоящего GIF) `animation` игнорируется.
     """
     state = request.app.state
+    cfg = state.settings
     try:
         await asyncio.to_thread(state.storage.ensure_job_space)
     except InsufficientStorage:
         return _storage_full()
+    try:        # быстрый отказ до тяжёлой проверки файла; окончательная атомарная проверка - в JobStore.create
+        await asyncio.to_thread(state.job_store.check_limits, body.upload_id, cfg.max_pending_jobs,
+                                cfg.max_jobs_per_upload)
+    except JobLimitError as err:
+        logger.warning("Задача отклонена: %s", err.code)
+        return _job_limit(err)
+    except Exception:
+        logger.exception("Не удалось проверить очередь")
+        return _error(500, "storage_error", "Не удалось сохранить задачу. Попробуйте позже.")
     found = await asyncio.to_thread(uploads.find_upload, state.settings.upload_root, body.upload_id)
     if found is None:
         return _error(404, "upload_not_found", "Загрузка не найдена.", {"upload_id": body.upload_id})
@@ -208,10 +288,14 @@ async def create_job(body: JobCreateRequest, request: Request):
             return state.job_store.create(
                 upload_id=body.upload_id, file_type=info.file_type, format=info.format, mode=body.mode,
                 keep_audio=body.keep_audio if info.file_type == "video" else None,
-                confirm_truncate=info.requires_confirmation)
+                confirm_truncate=info.requires_confirmation,
+                max_pending=cfg.max_pending_jobs, max_per_upload=cfg.max_jobs_per_upload)
 
     try:
         job = await asyncio.to_thread(create_if_upload_exists)
+    except JobLimitError as err:
+        logger.warning("Задача отклонена: %s", err.code)
+        return _job_limit(err)
     except Exception:
         logger.exception("Не удалось сохранить задачу")
         return _error(500, "storage_error", "Не удалось сохранить задачу. Попробуйте позже.")
@@ -269,6 +353,7 @@ def _resolve_result(output_root: Path, job: Job) -> tuple[Path, str] | None:
     responses={200: {"content": {"image/png": {}, "video/mp4": {}}, "description": "Файл результата (PNG или MP4)"},
                404: {"model": ErrorResponse, "description": "Задача не найдена (job_not_found) "
                                                             "или файл результата отсутствует (result_not_found)"},
+               429: {"model": ErrorResponse, "description": "Слишком много одновременных скачиваний (download_busy), см. Retry-After"},
                409: {"model": ErrorResponse, "description": "Задача не завершена (job_not_completed) "
                                                             "или завершилась ошибкой (job_failed)"},
                500: {"model": ErrorResponse, "description": "Внутренняя ошибка"}},
@@ -276,6 +361,21 @@ def _resolve_result(output_root: Path, job: Job) -> tuple[Path, str] | None:
 async def get_job_result(job_id: str, request: Request):
     """Скачивание результата завершённой задачи: PNG (`image/png`) или MP4 (`video/mp4`) как вложение."""
     state = request.app.state
+    slot = state.limits.downloads.try_acquire()      # слот держится, пока файл отправляется клиенту
+    if slot is None:
+        logger.warning("Скачивание отклонено: заняты все слоты (%d)", state.limits.downloads.limit)
+        return _download_busy(state.limits.downloads.limit)
+    try:
+        response = await _result_response(state, job_id, slot)
+    except BaseException:
+        slot.release()
+        raise
+    if not isinstance(response, _SlotFileResponse):
+        slot.release()                                # ошибка: файл не отдаётся
+    return response
+
+
+async def _result_response(state, job_id: str, slot: Slot):
     try:
         job = await asyncio.to_thread(state.job_store.get, job_id)
     except Exception:
@@ -294,4 +394,4 @@ async def get_job_result(job_id: str, request: Request):
     if found is None:
         return _error(404, "result_not_found", "Файл результата не найден.", {"job_id": job.job_id})
     path, media_type = found
-    return FileResponse(path, media_type=media_type, filename=f"ascii_{job.job_id}{path.suffix.lower()}")
+    return _SlotFileResponse(path, media_type=media_type, filename=f"ascii_{job.job_id}{path.suffix.lower()}", slot=slot)

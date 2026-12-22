@@ -50,6 +50,10 @@ GENERIC_ERROR = "Не удалось обработать файл. Попроб
 SERVICE_UNAVAILABLE = "Сервис обработки сейчас недоступен. Попробуйте позже."
 DOWNLOAD_FAILED = "Не удалось скачать файл из Telegram. Попробуйте отправить его ещё раз."
 TIMEOUT = "Обработка заняла слишком много времени. Попробуйте файл поменьше или позже."
+STORAGE_FULL = "На сервере сейчас недостаточно свободного места. Попробуйте чуть позже."
+QUEUE_FULL = "Сервер сейчас занят: очередь обработки заполнена. Попробуйте отправить файл чуть позже."
+TOO_MANY_JOBS = "Для этого файла уже идёт обработка. Дождитесь результата."
+SERVER_BUSY = "Сервер сейчас занят загрузкой и выдачей файлов. Попробуйте через минуту."
 
 # Ошибки Backend при загрузке и создании задачи (по коду из ответа API).
 BACKEND_ERRORS = {
@@ -66,6 +70,11 @@ BACKEND_ERRORS = {
     "video_check_unavailable": SERVICE_UNAVAILABLE,
     "storage_error": SERVICE_UNAVAILABLE,
     "backend_unavailable": SERVICE_UNAVAILABLE,
+    "insufficient_storage": STORAGE_FULL,
+    "queue_full": QUEUE_FULL,
+    "too_many_jobs": TOO_MANY_JOBS,
+    "upload_busy": SERVER_BUSY,
+    "download_busy": SERVER_BUSY,
 }
 
 # Ошибки обработки (error_code завершившейся с ошибкой задачи).
@@ -78,6 +87,7 @@ JOB_ERRORS = {
     "out_of_memory": "Файлу не хватило памяти для обработки. Попробуйте файл поменьше.",
     "worker_interrupted": "Обработка была прервана перезапуском сервиса. Отправьте файл заново.",
     "font_error": SERVICE_UNAVAILABLE,
+    "job_timeout": TIMEOUT,
     "media_error": "Не удалось обработать видео. Проверьте, что файл не повреждён, и попробуйте снова.",
 }
 

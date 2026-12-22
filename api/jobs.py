@@ -42,6 +42,28 @@ CREATE TABLE IF NOT EXISTS jobs (
 _NEW_COLUMNS = ("finished_at", "result_deleted_at")     # добавляются в базы, созданные до появления очистки файлов
 
 
+class JobLimitError(Exception):
+    """Новую задачу нельзя принять из-за лимита активных задач (queued + running)."""
+
+    code = "job_limit"
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"{self.code}: лимит {limit}")
+        self.limit = limit
+
+
+class QueueFullError(JobLimitError):
+    """Всего активных задач уже не меньше max_pending."""
+
+    code = "queue_full"
+
+
+class TooManyJobsError(JobLimitError):
+    """Для этой загрузки активных задач уже не меньше max_per_upload."""
+
+    code = "too_many_jobs"
+
+
 @dataclass(frozen=True)
 class Job:
     job_id: str
@@ -99,20 +121,62 @@ class JobStore:
                 if column not in have:
                     conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_upload_id ON jobs (upload_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at)")
 
     def create(self, *, upload_id: str, file_type: str, format: str, mode: str, keep_audio: bool | None,
-               confirm_truncate: bool) -> Job:
-        """Добавляет задачу со статусом queued и возвращает сохранённую запись."""
+               confirm_truncate: bool, max_pending: int | None = None, max_per_upload: int | None = None) -> Job:
+        """Добавляет задачу со статусом queued и возвращает сохранённую запись.
+
+        max_pending / max_per_upload (необязательные): лимиты активных задач (queued + running) - всего и для
+        этой загрузки; при превышении QueueFullError / TooManyJobsError, задача не создаётся. Подсчёт и вставка
+        выполняются в одной транзакции BEGIN IMMEDIATE (блокировка записи берётся до подсчёта), поэтому
+        параллельные запросы не могут вместе превысить лимит.
+        """
         now = _now()
         job_id = uuid.uuid4().hex
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
-                "INSERT INTO jobs (job_id, upload_id, status, file_type, format, mode, keep_audio, confirm_truncate,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (job_id, upload_id, STATUS_QUEUED, file_type, format, mode,
-                 None if keep_audio is None else int(keep_audio), int(confirm_truncate), now, now))
+        conn = sqlite3.connect(self._path, timeout=10.0, isolation_level=None)      # транзакциями управляем сами
+        with closing(conn):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._enforce_limits(conn, upload_id, max_pending, max_per_upload)
+                conn.execute(
+                    "INSERT INTO jobs (job_id, upload_id, status, file_type, format, mode, keep_audio, confirm_truncate,"
+                    " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (job_id, upload_id, STATUS_QUEUED, file_type, format, mode,
+                     None if keep_audio is None else int(keep_audio), int(confirm_truncate), now, now))
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
         return Job(job_id, upload_id, STATUS_QUEUED, file_type, format, mode, keep_audio, confirm_truncate,
                    now, now, None, None)
+
+    @staticmethod
+    def _enforce_limits(conn: sqlite3.Connection, upload_id: str, max_pending: int | None,
+                        max_per_upload: int | None) -> None:
+        active = (STATUS_QUEUED, STATUS_RUNNING)
+        if max_pending is not None:
+            total = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN (?, ?)", active).fetchone()[0]
+            if total >= max_pending:
+                raise QueueFullError(max_pending)
+        if max_per_upload is not None:
+            own = conn.execute("SELECT COUNT(*) FROM jobs WHERE upload_id = ? AND status IN (?, ?)",
+                               (upload_id, *active)).fetchone()[0]
+            if own >= max_per_upload:
+                raise TooManyJobsError(max_per_upload)
+
+    def count_active(self) -> int:
+        """Число задач queued + running."""
+        with closing(self._connect()) as conn:
+            return conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN (?, ?)",
+                                (STATUS_QUEUED, STATUS_RUNNING)).fetchone()[0]
+
+    def check_limits(self, upload_id: str, max_pending: int | None, max_per_upload: int | None) -> None:
+        """Предварительная (не атомарная) проверка лимитов: чтобы отказать до тяжёлой проверки файла.
+        Окончательное решение принимает create()."""
+        with closing(self._connect()) as conn:
+            self._enforce_limits(conn, upload_id, max_pending, max_per_upload)
 
     def get(self, job_id: str) -> Job | None:
         with closing(self._connect()) as conn:
