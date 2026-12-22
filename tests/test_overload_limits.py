@@ -7,14 +7,17 @@ API-тестам нужны httpx и python-multipart. Всё создаётся
 from __future__ import annotations
 
 import asyncio
+import gc
 import shutil
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -27,10 +30,10 @@ except ImportError:
 from api import routes, uploads
 from api.config import Settings, SettingsError, bind_address, is_local_host
 from api.jobs import JobStore, QueueFullError, TooManyJobsError
-from api.limits import ConcurrencyLimit
+from api.limits import ConcurrencyLimit, InspectionRunner, Limits
 from api.main import create_app
 from bot import texts
-from tests.test_api import encode, noise
+from tests.test_api import encode, multipart_body, noise
 from tests.test_jobs import make_settings
 
 
@@ -415,6 +418,323 @@ class SlotFileResponseTests(unittest.TestCase):
         with self.assertRaises(Exception):
             routes._SlotFileResponse(self.tmp / "no" / "such", slot=slot, stat_result="bad")
         self.assertEqual(self.limit.active, 0)
+
+
+class InspectionCancellationTests(unittest.TestCase):
+    """Отмена HTTP-запроса не должна освобождать слот и удалять .partial, пока inspect_file ещё работает."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="inspect cancel "))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = make_settings(self.root)
+
+    async def assert_idle(self, runner: InspectionRunner):
+        """После сценария не должно остаться задач, ожидающих проверок и занятых разрешений."""
+        await asyncio.sleep(0)
+        self.assertEqual(runner.active, 0, "остались активные проверки")
+        self.assertEqual(runner._pending, 0, "остались ожидающие проверки")
+        self.assertEqual(runner._tasks, set(), "остались задачи проверок")
+        self.assertTrue(runner._idle.is_set(), "раннер не перешёл в idle")
+        self.assertEqual(runner._slots._value, runner.limit, "разрешения семафора не освобождены")
+
+    def test_cancelled_upload_keeps_slot_and_partial_until_inspection_finishes(self):
+        body, ctype = multipart_body([("file", "a.png", "image/png", encode(noise(), "PNG"))])
+        state = SimpleNamespace(
+            settings=self.settings,
+            limits=Limits(1, 4),
+            storage=SimpleNamespace(ensure_upload_space=lambda _n: None),
+            inspections=InspectionRunner(1),
+        )
+
+        class Request:
+            app = SimpleNamespace(state=state)
+            headers = {"content-length": str(len(body)), "content-type": ctype}
+
+            async def stream(self):
+                yield body
+
+        started, release = threading.Event(), threading.Event()
+        seen = {}
+
+        def blocked(path, expected):
+            seen["path"] = path
+            started.set()
+            release.wait(5)
+            return uploads.FileInfo("image", "png", 64, 48, None, None, None, False)
+
+        async def scenario():
+            try:
+                with mock.patch.object(uploads, "inspect_file", side_effect=blocked):
+                    task = asyncio.create_task(routes.create_upload(Request()))
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    task.cancel()
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(task.done())
+                    self.assertEqual(state.limits.uploads.active, 1)
+                    self.assertTrue(seen["path"].exists(), "проверка ещё читает .partial")
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+            finally:
+                release.set()
+            self.assertEqual(state.limits.uploads.active, 0)
+            self.assertEqual(list(self.settings.upload_root.iterdir()), [])
+            await self.assert_idle(state.inspections)
+
+        asyncio.run(scenario())
+
+    def test_cancelled_job_inspection_keeps_inspection_permit(self):
+        upload_id = uuid.uuid4().hex
+        self.settings.upload_root.mkdir(parents=True, exist_ok=True)
+        (self.settings.upload_root / f"{upload_id}.png").write_bytes(b"stub")
+        store = JobStore(self.settings.database_path)
+        store.init()
+        state = SimpleNamespace(
+            settings=self.settings,
+            storage=SimpleNamespace(ensure_job_space=lambda: None, lock=threading.Lock()),
+            job_store=store,
+            inspections=InspectionRunner(1),
+        )
+        request = SimpleNamespace(app=SimpleNamespace(state=state))
+        started, release = threading.Event(), threading.Event()
+
+        def blocked(path, expected):
+            started.set()
+            release.wait(5)
+            return uploads.FileInfo("image", "png", 64, 48, None, None, None, False)
+
+        async def scenario():
+            try:
+                with mock.patch.object(uploads, "inspect_file", side_effect=blocked):
+                    task = asyncio.create_task(routes.create_job(routes.JobCreateRequest(upload_id=upload_id), request))
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    task.cancel()
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(task.done())
+                    self.assertEqual(state.inspections.active, 1)
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+            finally:
+                release.set()
+            self.assertEqual(state.inspections.active, 0)
+            self.assertEqual(store.count_active(), 0)
+            await self.assert_idle(state.inspections)
+
+        asyncio.run(scenario())
+
+    def test_cancelled_inspection_holds_permit_and_bounds_background_work(self):
+        async def scenario():
+            runner = InspectionRunner(1)
+            started_first, started_second, release = threading.Event(), threading.Event(), threading.Event()
+            calls = 0
+
+            def slow():
+                nonlocal calls
+                calls += 1
+                (started_first if calls == 1 else started_second).set()
+                release.wait(5)
+                return calls
+
+            first = asyncio.create_task(runner.run(slow))
+            self.assertTrue(await asyncio.to_thread(started_first.wait, 5))
+            second = asyncio.create_task(runner.run(slow))
+            await asyncio.sleep(0.05)
+            self.assertFalse(started_second.is_set(), "лимит проверок не соблюдён")
+            try:
+                first.cancel()
+                await asyncio.sleep(0.05)
+                self.assertFalse(first.done())
+                self.assertEqual(runner.active, 1)
+                self.assertFalse(started_second.is_set(), "отменённая проверка освободила разрешение раньше времени")
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                self.assertTrue(await asyncio.to_thread(started_second.wait, 5))
+                self.assertEqual(await second, 2)
+            finally:
+                release.set()
+            await self.assert_idle(runner)
+
+        asyncio.run(scenario())
+
+    def test_stop_waits_for_running_inspection(self):
+        async def scenario():
+            runner = InspectionRunner(1)
+            started, release = threading.Event(), threading.Event()
+
+            def slow():
+                started.set()
+                release.wait(5)
+                return "ok"
+
+            task = asyncio.create_task(runner.run(slow))
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            stop = asyncio.create_task(runner.stop())
+            try:
+                await asyncio.sleep(0.05)
+                self.assertFalse(stop.done(), "остановка не должна бросать работающую проверку")
+                release.set()
+                self.assertEqual(await task, "ok")
+                await stop
+                with self.assertRaises(RuntimeError):
+                    await runner.run(lambda: None)
+            finally:
+                release.set()
+            await self.assert_idle(runner)
+
+        asyncio.run(scenario())
+
+    def test_stop_does_not_start_inspections_waiting_for_semaphore(self):
+        async def scenario():
+            runner = InspectionRunner(1)
+            started, release = threading.Event(), threading.Event()
+            waiting_calls = []
+            waiters = []
+
+            def running():
+                started.set()
+                release.wait(5)
+                return "running"
+
+            def waiting():
+                waiting_calls.append(1)
+                return "waiting"
+
+            first = asyncio.create_task(runner.run(running))
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            waiters = [asyncio.create_task(runner.run(waiting)) for _ in range(3)]
+            await asyncio.sleep(0.05)
+            self.assertEqual(runner.active, 1)
+            stop = asyncio.create_task(runner.stop())
+            try:
+                await asyncio.sleep(0.05)
+                self.assertFalse(stop.done(), "остановка ждёт работающую проверку")
+                release.set()
+                self.assertEqual(await first, "running")
+                for waiter in waiters:
+                    with self.assertRaises(RuntimeError):
+                        await waiter
+                await stop
+                self.assertEqual(waiting_calls, [], "остановка не должна запускать ожидающие проверки")
+            finally:
+                release.set()
+                for waiter in waiters:
+                    waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+            await self.assert_idle(runner)
+
+        asyncio.run(scenario())
+
+    def test_repeated_cancellation_waits_for_running_inspection(self):
+        async def scenario():
+            runner = InspectionRunner(1)
+            started, release = threading.Event(), threading.Event()
+            calls = 0
+
+            def slow():
+                nonlocal calls
+                calls += 1
+                started.set()
+                release.wait(5)
+                return "done"
+
+            task = asyncio.create_task(runner.run(slow))
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            try:
+                for _ in range(3):
+                    task.cancel()
+                    await asyncio.sleep(0.02)
+                    self.assertFalse(task.done(), "повторная отмена не должна бросать проверку")
+                    self.assertEqual(runner.active, 1)
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+            self.assertEqual(calls, 1)
+            await self.assert_idle(runner)
+
+        asyncio.run(scenario())
+
+    def test_exception_in_inspection_racing_with_cancellation_releases_everything(self):
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            errors = []
+            loop.set_exception_handler(lambda _loop, context: errors.append(context))
+            runner = InspectionRunner(1)
+            started, release = threading.Event(), threading.Event()
+
+            def failing():
+                started.set()
+                release.wait(5)
+                raise ValueError("boom")
+
+            task = asyncio.create_task(runner.run(failing))
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            try:
+                task.cancel()
+                release.set()
+                try:
+                    await task
+                except (asyncio.CancelledError, ValueError):
+                    pass
+                else:
+                    self.fail("run() должен завершиться отменой или ошибкой inspect_file")
+            finally:
+                release.set()
+            gc.collect()
+            await asyncio.sleep(0)
+            self.assertEqual(errors, [], "исключение фоновой проверки не было получено")
+            await self.assert_idle(runner)
+
+        asyncio.run(scenario())
+
+    def test_cancelled_waiters_during_stop_do_not_hang_shutdown(self):
+        async def scenario():
+            runner = InspectionRunner(1)
+            started, release = threading.Event(), threading.Event()
+            waiting_calls = []
+            waiters = []
+            stop = None
+
+            def running():
+                started.set()
+                release.wait(5)
+                return "running"
+
+            def waiting():
+                waiting_calls.append(1)
+                return "waiting"
+
+            first = asyncio.create_task(runner.run(running))
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            try:
+                waiters = [asyncio.create_task(runner.run(waiting)) for _ in range(3)]
+                await asyncio.sleep(0.05)
+                stop = asyncio.create_task(runner.stop())
+                await asyncio.sleep(0.05)
+                self.assertFalse(stop.done(), "остановка ждёт работающую проверку")
+                for waiter in waiters:
+                    waiter.cancel()
+                results = await asyncio.gather(*waiters, return_exceptions=True)
+                self.assertTrue(all(isinstance(r, asyncio.CancelledError) for r in results), results)
+                await asyncio.sleep(0.05)
+                self.assertFalse(stop.done(), "отмена ожидающих не должна бросать работающую проверку")
+                release.set()
+                self.assertEqual(await first, "running")
+                await stop
+                self.assertEqual(waiting_calls, [])
+            finally:
+                release.set()
+                for waiter in waiters:
+                    waiter.cancel()
+                await asyncio.gather(first, *waiters, return_exceptions=True)
+                if stop is not None:
+                    await stop
+            await self.assert_idle(runner)
+
+        asyncio.run(scenario())
 
 
 class BotTextsTests(unittest.TestCase):

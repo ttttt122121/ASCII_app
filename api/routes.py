@@ -159,7 +159,7 @@ async def _receive_upload(request: Request, declared: str):
     try:
         received = await uploads.receive_file(request.stream(), request.headers.get("content-type", ""), upload_root)
         tmp = received.path
-        info = await asyncio.to_thread(uploads.inspect_file, tmp, received.detected)
+        info = await request.app.state.inspections.run(uploads.inspect_file, tmp, received.detected)
         await asyncio.to_thread(uploads.commit, tmp, upload_root, upload_id, info.extension)
         tmp = None
     except UploadError as err:
@@ -176,7 +176,11 @@ async def _receive_upload(request: Request, declared: str):
         return _error(500, "internal_error", "Внутренняя ошибка сервера.")
     finally:
         if tmp is not None:
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                # Windows может ещё держать файл; не маскируем исходную ошибку/отмену - уберёт очистка.
+                logger.warning("Не удалось удалить временный файл загрузки, повтор при очистке: %s", tmp.name)
 
     animation = info.file_type == "animation"
     return UploadResponse(
@@ -259,7 +263,7 @@ async def create_job(body: JobCreateRequest, request: Request):
         return _error(404, "upload_not_found", "Загрузка не найдена.", {"upload_id": body.upload_id})
     path, expected = found
     try:
-        info = await asyncio.to_thread(uploads.inspect_file, path, expected)
+        info = await state.inspections.run(uploads.inspect_file, path, expected)
     except UploadError as err:
         logger.info("Загруженный файл не прошёл проверку при создании задачи: %s", err.code)
         return _error(err.status if err.status >= 500 else 422, err.code, str(err), err.details)

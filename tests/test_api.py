@@ -7,13 +7,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -77,6 +80,20 @@ def limits(**kw):
     return mock.patch.object(uploads, "LIMITS", replace(uploads.LIMITS, **kw))
 
 
+def database_state(path: Path):
+    """Содержимое файла БД и строки задач для проверки, что тесты не трогают реальную базу."""
+    if not path.is_file():
+        return None
+    try:
+        data = path.read_bytes()
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+            rows = conn.execute(
+                "SELECT job_id, status, updated_at, result_deleted_at FROM jobs ORDER BY job_id").fetchall()
+    except (OSError, sqlite3.Error):
+        return None
+    return hashlib.sha256(data).hexdigest(), rows
+
+
 @unittest.skipIf(TestClient is None, "нужен httpx (pip install httpx)")
 class UploadApiTests(unittest.TestCase):
     @classmethod
@@ -112,7 +129,11 @@ class UploadApiTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.uploads = self.tmp / "uploads"
         self.jobs = self.tmp / "jobs"
-        self.settings = Settings(output_root=self.jobs, upload_root=self.uploads, log_level="WARNING")
+        self.db = self.tmp / "db"
+        self.settings = Settings(output_root=self.jobs, upload_root=self.uploads,
+                                 database_path=self.db / "ascii_app.sqlite3", log_level="WARNING")
+        self.assertNotEqual(self.settings.database_path.resolve(), Settings().database_path.resolve(),
+                            "тестовое приложение не должно открывать реальную БД")
         self.client = TestClient(create_app(self.settings))
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
@@ -145,6 +166,18 @@ class UploadApiTests(unittest.TestCase):
         return body
 
     # ------------------------------------------------------------------ успешные загрузки
+
+    def test_test_app_uses_temporary_database_and_does_not_touch_real_one(self):
+        real_db = Settings().database_path.resolve()
+        self.assertNotEqual(self.settings.database_path.resolve(), real_db)
+        self.assertTrue(self.settings.database_path.resolve().is_relative_to(self.tmp.resolve()))
+        self.assertEqual(self.client.app.state.settings.database_path, self.settings.database_path)
+        self.assertTrue(self.settings.database_path.is_file())
+        before = database_state(real_db)
+        resp = self.post(self.png, "a.png")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        if before is not None:
+            self.assertEqual(database_state(real_db), before, "запуск тестового приложения изменил реальную БД")
 
     def test_images_saved_in_configured_dir_without_conversion(self):
         cases = [("photo.jpg", self.jpg, "image/jpeg", "jpeg"), ("photo.jpeg", self.jpg, "image/jpeg", "jpeg"),
@@ -374,7 +407,7 @@ class UploadApiTests(unittest.TestCase):
                 self.assertLessEqual(len(shown), 255)
                 self.assertTrue(shown)
                 self.assertEqual(self.stored(), [f"{data['upload_id']}.png"])
-        self.assertEqual({p.name for p in self.tmp.iterdir()}, {"uploads"}, "ничего не создано вне корня загрузок")
+        self.assertEqual({p.name for p in self.tmp.iterdir()}, {"uploads", "db"}, "ничего не создано вне известных корней")
 
     def test_control_characters_removed_from_shown_name(self):
         body, ctype = multipart_body([("file", b"a\x07b\x1b[31m\x00c.png", "image/png", self.png)])
